@@ -1,54 +1,81 @@
 name: build uxplay-windows
+
 on:
   push:
     branches:
       - main
   workflow_dispatch:
-    inputs:
-      tmate_debug_enabled:
-        description: 'Run the build with tmate debugging enabled (https://github.com/marketplace/actions/debugging-with-tmate)'
-        default: false
-        required: false
-        type: boolean
+
+permissions:
+  contents: read
 
 jobs:
   build:
-    name: build uxplay
-    runs-on: windows-latest    
+    name: build uxplay (Win10 x64 portable)
+    runs-on: windows-2022
     permissions:
-      contents: write
-    
+      contents: read
+
     steps:
-      - name: clone the repo
+      - name: Clone repository
         uses: actions/checkout@v4
-          
-      - name: download & install Inno Setup
-        run: |
-          Invoke-WebRequest https://jrsoftware.org/download.php/is.exe -OutFile is.exe
-          start (Join-Path -Path $(Get-Location) -ChildPath "is.exe") /VERYSILENT
-        
-      - name: download+install mDNSResponder libraries
-        run: |
-          git clone -b rel/mDNSResponder-214 https://github.com/apple-oss-distributions/mDNSResponder.git --depth 1 mdns214
-          cp dnssd.vcxproj mdns214\mDNSWindows\DLL\dnssd.vcxproj
-          & 'C:\Program Files\Microsoft Visual Studio\2022\Enterprise\MSBuild\Current\Bin\MSBuild.exe' mdns214\mDNSWindows\DLL\dnssd.vcxproj /p:Configuration=Release /p:Platform=x64
 
-          mkdir "C:\Program Files\Bonjour SDK\Include"
-          mkdir "C:\Program Files\Bonjour SDK\Lib\x64"
-          cp mdns214\mDNSShared\dns_sd.h "C:\Program Files\Bonjour SDK\Include\dns_sd.h"
-          cp mdns214\mDNSWindows\DLL\x64\Release\dnssd.lib "C:\Program Files\Bonjour SDK\Lib\x64\dnssd.lib"
-        # this compiling has errors, but we don't care because all we need is dnssd.lib which gets compiled with no issues
-        continue-on-error: true
+      - name: Build dnssd.lib from Apple OSS mDNSResponder-214
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          git clone --branch rel/mDNSResponder-214 --depth 1 --single-branch https://github.com/apple-oss-distributions/mDNSResponder.git mdns214
+          if ($LASTEXITCODE -ne 0) { throw "Failed to clone mDNSResponder." }
 
-      - name: download+install msys2 and related build dependencies
+          $sha = (git -C mdns214 rev-parse HEAD).Trim()
+          if ($sha -ne "0b67687f77235ba5e9401d769f7e9e6d2a4a70a3") {
+            throw "mDNSResponder commit mismatch: got $sha"
+          }
+
+          Copy-Item -LiteralPath "dnssd.vcxproj" -Destination "mdns214\mDNSWindows\DLL\dnssd.vcxproj" -Force
+
+          $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
+          $msbuild = $null
+          if (Test-Path -LiteralPath $vswhere) {
+            $msbuild = & $vswhere -latest -products * -requires Microsoft.Component.MSBuild -find "MSBuild\**\Bin\MSBuild.exe" | Select-Object -First 1
+          }
+          if (-not $msbuild) {
+            $msbuild = "C:\Program Files\Microsoft Visual Studio\2022\Enterprise\MSBuild\Current\Bin\MSBuild.exe"
+          }
+          if (-not (Test-Path -LiteralPath $msbuild)) {
+            throw "MSBuild.exe not found."
+          }
+
+          & $msbuild "mdns214\mDNSWindows\DLL\dnssd.vcxproj" /m /p:Configuration=Release /p:Platform=x64
+
+          $headerSrc = "mdns214\mDNSShared\dns_sd.h"
+          $libSrc = "mdns214\mDNSWindows\DLL\x64\Release\dnssd.lib"
+          if (-not (Test-Path -LiteralPath $headerSrc) -or -not (Test-Path -LiteralPath $libSrc)) {
+            throw "dnssd.lib or dns_sd.h was not generated."
+          }
+
+          $sdkDir = Join-Path $env:GITHUB_WORKSPACE "bonjour-sdk"
+          New-Item -ItemType Directory -Force -Path (Join-Path $sdkDir "Include") | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $sdkDir "Lib\x64") | Out-Null
+          Copy-Item -LiteralPath $headerSrc -Destination (Join-Path $sdkDir "Include\dns_sd.h") -Force
+          Copy-Item -LiteralPath $libSrc -Destination (Join-Path $sdkDir "Lib\x64\dnssd.lib") -Force
+
+          $sdkForEnv = $sdkDir.Replace("\", "/")
+          Add-Content -LiteralPath $env:GITHUB_ENV -Value "BONJOUR_SDK_HOME=$sdkForEnv"
+
+      - name: Set up MSYS2 MINGW64 and build dependencies
+        id: msys2
         uses: msys2/setup-msys2@v2
         with:
+          msystem: MINGW64
           update: true
           install: >-
             git
-            zip
             mingw-w64-x86_64-cmake
+            mingw-w64-x86_64-ninja
             mingw-w64-x86_64-gcc
+            mingw-w64-x86_64-binutils
+            mingw-w64-x86_64-openssl
             mingw-w64-x86_64-libplist
             mingw-w64-x86_64-json-glib
             mingw-w64-x86_64-gstreamer
@@ -57,93 +84,184 @@ jobs:
             mingw-w64-x86_64-gst-plugins-good
             mingw-w64-x86_64-gst-plugins-bad
 
-      - name: compiling uxplay (finally)
+      - name: Compile upstream UxPlay v1.73.7
         shell: msys2 {0}
         run: |
-          git clone https://github.com/FDH2/UxPlay && cd UxPlay
-          mkdir build && cd build
-          cmake ..
-          ninja
-          
-          mkdir artifact && cd artifact
-          mkdir lib
-          cp -r /mingw64/lib/gstreamer-1.0 lib/gstreamer-1.0
-          cp -r /mingw64/bin bin
-          cp ../uxplay.exe bin
+          set -euo pipefail
+          git clone --branch v1.73.7 --depth 1 --single-branch https://github.com/FDH2/UxPlay.git UxPlay
+          UXPLAY_SHA="$(git -C UxPlay rev-parse HEAD)"
+          if [ "$UXPLAY_SHA" != "df67c212a433cf6dda3676dd40c097900d24e645" ]; then
+            echo "UxPlay commit mismatch: $UXPLAY_SHA" >&2
+            exit 1
+          fi
 
-        # remove unnecessary DLLs so we get a smaller installer
-      - name: Prune compilation artifact directory
+          cmake -S UxPlay -B UxPlay/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DNO_MARCH_NATIVE=ON
+          cmake --build UxPlay/build --parallel
+
+          mkdir -p UxPlay/build/artifact/lib
+          cp -r /mingw64/lib/gstreamer-1.0 UxPlay/build/artifact/lib/gstreamer-1.0
+          cp -r /mingw64/bin UxPlay/build/artifact/bin
+          cp UxPlay/build/uxplay.exe UxPlay/build/artifact/bin/
+
+      - name: Prune and verify PE DLL dependencies
+        shell: powershell
         run: |
-          $artifactDir = "D:\a\uxplay-windows\uxplay-windows\UxPlay\build\artifact"
-          $keepListFile = "D:\a\uxplay-windows\uxplay-windows\dll-libs-list.txt"
-          
-          # Read patterns from the keep list (can include wildcards)
-          $keepPatterns = @()
-          Get-Content $keepListFile | ForEach-Object {
-              $pattern = $_.Trim()
-              if ($pattern) {
-                  $keepPatterns += $pattern
-              }
+          $ErrorActionPreference = "Stop"
+          $artifactDir = Join-Path $env:GITHUB_WORKSPACE "UxPlay\build\artifact"
+          $keepListFile = Join-Path $env:GITHUB_WORKSPACE "dll-libs-list.txt"
+          $msysBin = Join-Path "${{ steps.msys2.outputs.msys2-location }}" "mingw64\bin"
+          $objdump = Join-Path $msysBin "objdump.exe"
+          if (-not (Test-Path -LiteralPath $objdump)) {
+            throw "objdump.exe not found at $objdump"
           }
-      
-          Write-Host "Total keep patterns: $($keepPatterns.Count)"
-      
-          # Get all files currently existing in the target directory and its subdirectories
-          $allFilesInTarget = Get-ChildItem -Path $artifactDir -Recurse -File
-      
-          Write-Host "Total files found in target directory before pruning: $($allFilesInTarget.Count)"
-      
+
+          $keepPatterns = Get-Content -LiteralPath $keepListFile |
+            ForEach-Object { $_.Trim() } |
+            Where-Object { $_ }
+
+          $basePrefix = $artifactDir.TrimEnd("\") + "\"
           $deletedCount = 0
           $keptCount = 0
-          
-          # Iterate through all files and check if they match any keep pattern
-          foreach ($currentFile in $allFilesInTarget) {
-              $currentFilePath = $currentFile.FullName
-              $shouldKeep = $false
-              
-              # Check if the current file matches any of the keep patterns
-              foreach ($pattern in $keepPatterns) {
-                  if ($currentFilePath -like $pattern) {
-                      $shouldKeep = $true
-                      $keptCount++
-                      break
-                  }
+          Get-ChildItem -LiteralPath $artifactDir -Recurse -File | ForEach-Object {
+            $relPath = $_.FullName.Substring($basePrefix.Length)
+            $shouldKeep = $false
+            foreach ($pattern in $keepPatterns) {
+              if ($relPath -like $pattern) {
+                $shouldKeep = $true
+                break
               }
-              
-              if (-not $shouldKeep) {
-                  Remove-Item $currentFilePath -Force
-                  $deletedCount++
-              }
+            }
+            if ($shouldKeep) {
+              $keptCount++
+            } else {
+              Remove-Item -LiteralPath $_.FullName -Force
+              $deletedCount++
+            }
           }
-      
-          Write-Host "Cleanup complete! Kept $keptCount files, deleted $deletedCount files." -ForegroundColor Green
-          Write-Host "`nContents of $artifactDir after pruning:"
-          Get-ChildItem -Path $artifactDir -Recurse | Select-Object FullName
-        shell: powershell
+          Write-Host "Prune complete: kept $keptCount files, deleted $deletedCount files."
 
-      # compiling the python tray icon into an .exe
-      - name: install pyinstaller and dependencies
+          # Explicitly drop d3dcompiler_47.dll to avoid Win10 entry-point crash (#41)
+          Get-ChildItem -LiteralPath $artifactDir -Recurse -File -Filter "d3dcompiler_47.dll" | ForEach-Object {
+            Remove-Item -LiteralPath $_.FullName -Force
+            Write-Host "Removed $($_.FullName)"
+          }
+
+          # Complete transitive PE DLL closure from official MSYS2 mingw64/bin
+          $queue = [System.Collections.Generic.Queue[string]]::new()
+          $visited = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          $unresolved = [System.Collections.Generic.SortedSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
+          $copiedDeps = 0
+
+          Get-ChildItem -LiteralPath $artifactDir -Recurse -File |
+            Where-Object { $_.Extension -in @(".exe", ".dll") } |
+            ForEach-Object { $queue.Enqueue($_.FullName) }
+
+          $winDir = if ($env:WINDIR) { $env:WINDIR } else { "C:\Windows" }
+          $sysDirs = @((Join-Path $winDir "System32"), $winDir)
+          $artifactBin = Join-Path $artifactDir "bin"
+
+          while ($queue.Count -gt 0) {
+            $binary = $queue.Dequeue()
+            if (-not $visited.Add($binary)) { continue }
+
+            $output = & $objdump -p $binary 2>&1
+            if ($LASTEXITCODE -ne 0) {
+              throw "objdump failed for $binary`n$($output -join [Environment]::NewLine)"
+            }
+
+            $imports = foreach ($line in $output) {
+              if ($line -match "DLL Name:\s*(.+)$") { $Matches[1].Trim() }
+            }
+
+            foreach ($imp in ($imports | Sort-Object -Unique)) {
+              $localCandidate = @(
+                (Join-Path (Split-Path -Parent $binary) $imp),
+                (Join-Path $artifactBin $imp)
+              ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
+
+              if ($localCandidate) {
+                $queue.Enqueue((Resolve-Path -LiteralPath $localCandidate).Path)
+                continue
+              }
+
+              if ($imp -ieq "dnssd.dll" -or $imp -match "^(api-ms-win-|ext-ms-win-)") {
+                continue
+              }
+
+              $msysCandidate = Join-Path $msysBin $imp
+              if (Test-Path -LiteralPath $msysCandidate) {
+                $dest = Join-Path $artifactBin $imp
+                if (-not (Test-Path -LiteralPath $dest)) {
+                  Copy-Item -LiteralPath $msysCandidate -Destination $dest -Force
+                  $copiedDeps++
+                }
+                $queue.Enqueue((Resolve-Path -LiteralPath $dest).Path)
+                continue
+              }
+
+              $isSystem = $false
+              foreach ($sd in $sysDirs) {
+                if (Test-Path -LiteralPath (Join-Path $sd $imp)) {
+                  $isSystem = $true
+                  break
+                }
+              }
+              if ($isSystem) { continue }
+
+              $relBin = $binary.Substring($basePrefix.Length)
+              [void]$unresolved.Add("$imp required by $relBin")
+            }
+          }
+
+          if ($unresolved.Count -gt 0) {
+            throw ("Unresolved non-system DLL dependencies:`n" + ($unresolved -join [Environment]::NewLine))
+          }
+          Write-Host "PE dependency closure verified: $($visited.Count) binaries inspected, $copiedDeps additional MSYS2 DLLs copied."
+
+      - name: Set up Python 3.12 x64
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          architecture: "x64"
+
+      - name: Build tray executable and package portable ZIP
+        shell: powershell
         run: |
+          $ErrorActionPreference = "Stop"
           python -m venv ./venv
           .\venv\Scripts\Activate.ps1
           python -m pip install --upgrade pip
-          pip install pyinstaller pystray
+          python -m pip install --only-binary=:all: pyinstaller==6.19.0 pystray==0.19.5
 
           pyinstaller --noconsole --onedir --clean --name uxplay-windows --icon=icon.ico tray.py
+          if ($LASTEXITCODE -ne 0) { throw "PyInstaller failed." }
 
-          cp -r D:\a\uxplay-windows\uxplay-windows\UxPlay\build\artifact\* D:\a\uxplay-windows\uxplay-windows\dist\uxplay-windows\_internal
-          cp D:\a\uxplay-windows\uxplay-windows\icon.ico D:\a\uxplay-windows\uxplay-windows\dist\uxplay-windows\_internal
-          
-      - name: compile the installer with inno setup
-        run: .$(Join-Path -Path ${env:PROGRAMFILES(X86)} -ChildPath 'Inno Setup 6\\ISCC.exe') $(Join-Path -Path $(Get-Location) -ChildPath "script.iss")
-        
-      - name: uploading artifact
+          $distDir = Join-Path $env:GITHUB_WORKSPACE "dist\uxplay-windows"
+          $internalDir = Join-Path $distDir "_internal"
+          $artifactDir = Join-Path $env:GITHUB_WORKSPACE "UxPlay\build\artifact"
+
+          Copy-Item -Path (Join-Path $artifactDir "*") -Destination $internalDir -Recurse -Force
+          Copy-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE "icon.ico") -Destination $internalDir -Force
+          Copy-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE "LICENSE.md") -Destination $distDir -Force
+
+          $trayExe = Join-Path $distDir "uxplay-windows.exe"
+          $uxplayExe = Join-Path $internalDir "bin\uxplay.exe"
+          if (-not (Test-Path -LiteralPath $trayExe) -or -not (Test-Path -LiteralPath $uxplayExe)) {
+            throw "Missing expected executables in $distDir"
+          }
+
+          $outDir = Join-Path $env:GITHUB_WORKSPACE "Output"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+          $zipPath = Join-Path $outDir "uxplay-windows-1.72.1-3-uxplay1.73.7-win10-x64-portable.zip"
+          Compress-Archive -Path (Join-Path $distDir "*") -DestinationPath $zipPath -CompressionLevel Optimal
+
+          $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $zipName = Split-Path -Leaf $zipPath
+          "$hash  $zipName" | Set-Content -LiteralPath (Join-Path $outDir "SHA256SUMS.txt") -Encoding ascii
+
+      - name: Upload portable ZIP artifact
         uses: actions/upload-artifact@v4
         with:
-          name: uxplay-windows
-          path: Output\uxplay-windows.exe
-
-      # move this between steps for debugging
-      - name: (optional) Setup tmate session
-        uses: mxschmitt/action-tmate@v3
-        if: ${{ github.event_name == 'workflow_dispatch' && inputs.tmate_debug_enabled }}
+          name: uxplay-windows-win10-x64-portable
+          path: Output/*
+          if-no-files-found: error
