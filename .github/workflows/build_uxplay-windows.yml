@@ -50,9 +50,10 @@ jobs:
 
           $headerSrc = "mdns214\mDNSShared\dns_sd.h"
           $libSrc = "mdns214\mDNSWindows\DLL\x64\Release\dnssd.lib"
-          if (-not (Test-Path -LiteralPath $headerSrc) -or -not (Test-Path -LiteralPath $libSrc)) {
+          if (-not (Test-Path -LiteralPath $headerSrc) -or -not (Test-Path -LiteralPath $libSrc) -or (Get-Item -LiteralPath $libSrc).Length -eq 0) {
             throw "dnssd.lib or dns_sd.h was not generated."
           }
+          $global:LASTEXITCODE = 0
 
           $sdkDir = Join-Path $env:GITHUB_WORKSPACE "bonjour-sdk"
           New-Item -ItemType Directory -Force -Path (Join-Path $sdkDir "Include") | Out-Null
@@ -73,6 +74,7 @@ jobs:
             git
             mingw-w64-x86_64-cmake
             mingw-w64-x86_64-ninja
+            mingw-w64-x86_64-pkgconf
             mingw-w64-x86_64-gcc
             mingw-w64-x86_64-binutils
             mingw-w64-x86_64-openssl
@@ -184,7 +186,7 @@ jobs:
                 continue
               }
 
-              if ($imp -ieq "dnssd.dll" -or $imp -match "^(api-ms-win-|ext-ms-win-)") {
+              if ($imp -ieq "dnssd.dll" -or $imp -ieq "d3dcompiler_47.dll" -or $imp -match "^(api-ms-win-|ext-ms-win-)") {
                 continue
               }
 
