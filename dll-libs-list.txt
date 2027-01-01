@@ -185,7 +185,7 @@ bin\libzbar*
 bin\libzimg*
 bin\libzstd.dll
 bin\libzvbi*
-bin\postproc*
+bin\postproc*.dll
 bin\SDL2.dll
 bin\swresample*
 bin\swscale*

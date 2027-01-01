@@ -20,19 +20,21 @@ jobs:
       - name: Clone repository
         uses: actions/checkout@v4
 
-      - name: Build dnssd.lib from Apple OSS mDNSResponder-214
+      - name: Build Bonjour SDK (dnssd + mDNSResponder) from Apple OSS mDNSResponder-2881
         shell: powershell
         run: |
           $ErrorActionPreference = "Stop"
-          git clone --branch rel/mDNSResponder-214 --depth 1 --single-branch https://github.com/apple-oss-distributions/mDNSResponder.git mdns214
+          git clone --branch rel/mDNSResponder-2881 --depth 1 --single-branch https://github.com/apple-oss-distributions/mDNSResponder.git mdns2881
           if ($LASTEXITCODE -ne 0) { throw "Failed to clone mDNSResponder." }
 
-          $sha = (git -C mdns214 rev-parse HEAD).Trim()
-          if ($sha -ne "0b67687f77235ba5e9401d769f7e9e6d2a4a70a3") {
+          $sha = (git -C mdns2881 rev-parse HEAD).Trim()
+          if ($sha -ne "641cdf73ef46e1824895cbc44ad8ac7647da2479") {
             throw "mDNSResponder commit mismatch: got $sha"
           }
 
-          Copy-Item -LiteralPath "dnssd.vcxproj" -Destination "mdns214\mDNSWindows\DLL\dnssd.vcxproj" -Force
+          $patchPath = Join-Path $env:GITHUB_WORKSPACE "mdnsresponder-patches\2881.patch"
+          & git -C mdns2881 apply --ignore-whitespace $patchPath
+          if ($LASTEXITCODE -ne 0) { throw "Failed to apply mDNSResponder 2881.patch." }
 
           $vswhere = Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\Installer\vswhere.exe"
           $msbuild = $null
@@ -46,20 +48,30 @@ jobs:
             throw "MSBuild.exe not found."
           }
 
-          & $msbuild "mdns214\mDNSWindows\DLL\dnssd.vcxproj" /m /p:Configuration=Release /p:Platform=x64
+          & $msbuild "mdns2881\mDNSWindows\DLL\dnssd.vcxproj" /m /t:Build /p:Configuration=Release /p:Platform=x64
+          if ($LASTEXITCODE -ne 0) { throw "dnssd.dll build failed." }
 
-          $headerSrc = "mdns214\mDNSShared\dns_sd.h"
-          $libSrc = "mdns214\mDNSWindows\DLL\x64\Release\dnssd.lib"
-          if (-not (Test-Path -LiteralPath $headerSrc) -or -not (Test-Path -LiteralPath $libSrc) -or (Get-Item -LiteralPath $libSrc).Length -eq 0) {
-            throw "dnssd.lib or dns_sd.h was not generated."
+          & $msbuild "mdns2881\mDNSWindows\SystemService\mDNSResponder.vcxproj" /m /t:Build /p:Configuration=Release /p:Platform=x64
+          if ($LASTEXITCODE -ne 0) { throw "mDNSResponder.exe build failed." }
+
+          $headerSrc = "mdns2881\mDNSShared\dns_sd.h"
+          $libSrc = "mdns2881\mDNSWindows\DLL\x64\Release\dnssd.lib"
+          $dllSrc = "mdns2881\mDNSWindows\DLL\x64\Release\dnssd.dll"
+          $svcSrc = "mdns2881\mDNSWindows\SystemService\x64\Release\mDNSResponder.exe"
+          foreach ($f in @($headerSrc, $libSrc, $dllSrc, $svcSrc)) {
+            if (-not (Test-Path -LiteralPath $f) -or (Get-Item -LiteralPath $f).Length -eq 0) {
+              throw "Expected Bonjour SDK output missing or empty: $f"
+            }
           }
-          $global:LASTEXITCODE = 0
 
           $sdkDir = Join-Path $env:GITHUB_WORKSPACE "bonjour-sdk"
           New-Item -ItemType Directory -Force -Path (Join-Path $sdkDir "Include") | Out-Null
           New-Item -ItemType Directory -Force -Path (Join-Path $sdkDir "Lib\x64") | Out-Null
+          New-Item -ItemType Directory -Force -Path (Join-Path $sdkDir "Bin\x64") | Out-Null
           Copy-Item -LiteralPath $headerSrc -Destination (Join-Path $sdkDir "Include\dns_sd.h") -Force
           Copy-Item -LiteralPath $libSrc -Destination (Join-Path $sdkDir "Lib\x64\dnssd.lib") -Force
+          Copy-Item -LiteralPath $dllSrc -Destination (Join-Path $sdkDir "Bin\x64\dnssd.dll") -Force
+          Copy-Item -LiteralPath $svcSrc -Destination (Join-Path $sdkDir "Bin\x64\mDNSResponder.exe") -Force
 
           $sdkForEnv = $sdkDir.Replace("\", "/")
           Add-Content -LiteralPath $env:GITHUB_ENV -Value "BONJOUR_SDK_HOME=$sdkForEnv"
@@ -142,6 +154,12 @@ jobs:
           }
           Write-Host "Prune complete: kept $keptCount files, deleted $deletedCount files."
 
+          $dnssdSrc = Join-Path $env:GITHUB_WORKSPACE "bonjour-sdk\Bin\x64\dnssd.dll"
+          if (-not (Test-Path -LiteralPath $dnssdSrc)) {
+            throw "dnssd.dll not found at $dnssdSrc"
+          }
+          Copy-Item -LiteralPath $dnssdSrc -Destination (Join-Path $artifactDir "bin\dnssd.dll") -Force
+
           # Explicitly drop d3dcompiler_47.dll to avoid Win10 entry-point crash (#41)
           Get-ChildItem -LiteralPath $artifactDir -Recurse -File -Filter "d3dcompiler_47.dll" | ForEach-Object {
             Remove-Item -LiteralPath $_.FullName -Force
@@ -157,6 +175,12 @@ jobs:
           Get-ChildItem -LiteralPath $artifactDir -Recurse -File |
             Where-Object { $_.Extension -in @(".exe", ".dll") } |
             ForEach-Object { $queue.Enqueue($_.FullName) }
+
+          $mdnsExeSrc = Join-Path $env:GITHUB_WORKSPACE "bonjour-sdk\Bin\x64\mDNSResponder.exe"
+          if (-not (Test-Path -LiteralPath $mdnsExeSrc)) {
+            throw "mDNSResponder.exe not found at $mdnsExeSrc"
+          }
+          $queue.Enqueue((Resolve-Path -LiteralPath $mdnsExeSrc).Path)
 
           $winDir = if ($env:WINDIR) { $env:WINDIR } else { "C:\Windows" }
           $sysDirs = @((Join-Path $winDir "System32"), $winDir)
@@ -186,7 +210,7 @@ jobs:
                 continue
               }
 
-              if ($imp -ieq "dnssd.dll" -or $imp -ieq "d3dcompiler_47.dll" -or $imp -match "^(api-ms-win-|ext-ms-win-)") {
+              if ($imp -ieq "d3dcompiler_47.dll" -or $imp -match "^(api-ms-win-|ext-ms-win-)") {
                 continue
               }
 
@@ -210,7 +234,11 @@ jobs:
               }
               if ($isSystem) { continue }
 
-              $relBin = $binary.Substring($basePrefix.Length)
+              $relBin = if ($binary.StartsWith($basePrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                $binary.Substring($basePrefix.Length)
+              } else {
+                Split-Path -Leaf $binary
+              }
               [void]$unresolved.Add("$imp required by $relBin")
             }
           }
@@ -245,16 +273,21 @@ jobs:
           Copy-Item -Path (Join-Path $artifactDir "*") -Destination $internalDir -Recurse -Force
           Copy-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE "icon.ico") -Destination $internalDir -Force
           Copy-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE "LICENSE.md") -Destination $distDir -Force
+          Copy-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE "bonjour-sdk\Bin\x64\mDNSResponder.exe") -Destination (Join-Path $distDir "mDNSResponder.exe") -Force
 
           $trayExe = Join-Path $distDir "uxplay-windows.exe"
+          $mdnsExe = Join-Path $distDir "mDNSResponder.exe"
           $uxplayExe = Join-Path $internalDir "bin\uxplay.exe"
-          if (-not (Test-Path -LiteralPath $trayExe) -or -not (Test-Path -LiteralPath $uxplayExe)) {
-            throw "Missing expected executables in $distDir"
+          $dnssdDll = Join-Path $internalDir "bin\dnssd.dll"
+          foreach ($f in @($trayExe, $mdnsExe, $uxplayExe, $dnssdDll)) {
+            if (-not (Test-Path -LiteralPath $f)) {
+              throw "Missing expected output in ${distDir}: $f"
+            }
           }
 
           $outDir = Join-Path $env:GITHUB_WORKSPACE "Output"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-          $zipPath = Join-Path $outDir "uxplay-windows-1.72.1-3-uxplay1.73.7-win10-x64-portable.zip"
+          $zipPath = Join-Path $outDir "uxplay-windows-1.72.1-3-uxplay1.73.7-mdns2881-win10-x64-portable.zip"
           Compress-Archive -Path (Join-Path $distDir "*") -DestinationPath $zipPath -CompressionLevel Optimal
 
           $hash = (Get-FileHash -LiteralPath $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
