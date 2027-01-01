@@ -64,27 +64,27 @@ jobs:
           $sdkForEnv = $sdkDir.Replace("\", "/")
           Add-Content -LiteralPath $env:GITHUB_ENV -Value "BONJOUR_SDK_HOME=$sdkForEnv"
 
-      - name: Set up MSYS2 MINGW64 and build dependencies
+      - name: Set up MSYS2 UCRT64 and build dependencies
         id: msys2
         uses: msys2/setup-msys2@v2
         with:
-          msystem: MINGW64
+          msystem: UCRT64
           update: true
           install: >-
             git
-            mingw-w64-x86_64-cmake
-            mingw-w64-x86_64-ninja
-            mingw-w64-x86_64-pkgconf
-            mingw-w64-x86_64-gcc
-            mingw-w64-x86_64-binutils
-            mingw-w64-x86_64-openssl
-            mingw-w64-x86_64-libplist
-            mingw-w64-x86_64-json-glib
-            mingw-w64-x86_64-gstreamer
-            mingw-w64-x86_64-gst-plugins-base
-            mingw-w64-x86_64-gst-libav
-            mingw-w64-x86_64-gst-plugins-good
-            mingw-w64-x86_64-gst-plugins-bad
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+            mingw-w64-ucrt-x86_64-pkgconf
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-binutils
+            mingw-w64-ucrt-x86_64-openssl
+            mingw-w64-ucrt-x86_64-libplist
+            mingw-w64-ucrt-x86_64-json-glib
+            mingw-w64-ucrt-x86_64-gstreamer
+            mingw-w64-ucrt-x86_64-gst-plugins-base
+            mingw-w64-ucrt-x86_64-gst-libav
+            mingw-w64-ucrt-x86_64-gst-plugins-good
+            mingw-w64-ucrt-x86_64-gst-plugins-bad
 
       - name: Compile upstream UxPlay v1.73.7
         shell: msys2 {0}
@@ -101,8 +101,8 @@ jobs:
           cmake --build UxPlay/build --parallel
 
           mkdir -p UxPlay/build/artifact/lib
-          cp -r /mingw64/lib/gstreamer-1.0 UxPlay/build/artifact/lib/gstreamer-1.0
-          cp -r /mingw64/bin UxPlay/build/artifact/bin
+          cp -r /ucrt64/lib/gstreamer-1.0 UxPlay/build/artifact/lib/gstreamer-1.0
+          cp -r /ucrt64/bin UxPlay/build/artifact/bin
           cp UxPlay/build/uxplay.exe UxPlay/build/artifact/bin/
 
       - name: Prune and verify PE DLL dependencies
@@ -111,7 +111,7 @@ jobs:
           $ErrorActionPreference = "Stop"
           $artifactDir = Join-Path $env:GITHUB_WORKSPACE "UxPlay\build\artifact"
           $keepListFile = Join-Path $env:GITHUB_WORKSPACE "dll-libs-list.txt"
-          $msysBin = Join-Path "${{ steps.msys2.outputs.msys2-location }}" "mingw64\bin"
+          $msysBin = Join-Path "${{ steps.msys2.outputs.msys2-location }}" "ucrt64\bin"
           $objdump = Join-Path $msysBin "objdump.exe"
           if (-not (Test-Path -LiteralPath $objdump)) {
             throw "objdump.exe not found at $objdump"
@@ -148,7 +148,7 @@ jobs:
             Write-Host "Removed $($_.FullName)"
           }
 
-          # Complete transitive PE DLL closure from official MSYS2 mingw64/bin
+          # Complete transitive PE DLL closure from official MSYS2 ucrt64/bin
           $queue = [System.Collections.Generic.Queue[string]]::new()
           $visited = [System.Collections.Generic.HashSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
           $unresolved = [System.Collections.Generic.SortedSet[string]]::new([System.StringComparer]::OrdinalIgnoreCase)
