@@ -63,6 +63,36 @@ function Remove-ExistingBonjourService {
     }
 }
 
+function Restart-BonjourServiceSafely {
+    $svc = Get-Service -Name $ServiceName -ErrorAction Stop
+    for ($i = 0; $i -lt 30; $i++) {
+        $svc.Refresh()
+        if ($svc.Status -ne [System.ServiceProcess.ServiceControllerStatus]::StartPending) {
+            break
+        }
+        Start-Sleep -Milliseconds 500
+    }
+
+    $svc.Refresh()
+    if ($svc.Status -eq [System.ServiceProcess.ServiceControllerStatus]::Running) {
+        for ($attempt = 1; $attempt -le 3; $attempt++) {
+            try {
+                Stop-Service -Name $ServiceName -Force -ErrorAction Stop
+                break
+            } catch {
+                if ($attempt -eq 3) {
+                    throw
+                }
+                Start-Sleep -Seconds 1
+            }
+        }
+        $svc.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Stopped, [TimeSpan]::FromSeconds(15))
+    }
+
+    Start-Service -Name $ServiceName
+    $svc.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Running, [TimeSpan]::FromSeconds(15))
+}
+
 function Test-WritableAclWarning {
     param([string]$TargetPath)
 
@@ -101,7 +131,10 @@ if ($Uninstall) {
     }
 
     try {
-        $filters = @(Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | Where-Object { $_.Program -ieq $ExePath })
+        $filters = @(Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | Where-Object {
+            -not [string]::IsNullOrWhiteSpace([string]$_.Program) -and
+            ([System.Environment]::ExpandEnvironmentVariables([string]$_.Program) -ieq $ExePath)
+        })
         foreach ($flt in $filters) {
             $flt | Get-NetFirewallRule -ErrorAction SilentlyContinue | Remove-NetFirewallRule -ErrorAction SilentlyContinue
         }
@@ -162,7 +195,7 @@ if ($curImg -ne $ExpectedImagePath) {
     if ($verifiedImg -ne $ExpectedImagePath) {
         throw "Failed to repair ImagePath. Expected '$ExpectedImagePath', got '$verifiedImg'."
     }
-    Restart-Service -Name $ServiceName -Force
+    Restart-BonjourServiceSafely
     Write-Host "[FIXED] Quoted service ImagePath and restarted '$ServiceName': $verifiedImg"
 } else {
     Write-Host "[OK] Service ImagePath is properly quoted: $curImg"
@@ -201,7 +234,10 @@ if (Test-Path -LiteralPath $runKeyPath) {
 if (-not $AllowPublicFirewall) {
     try {
         Start-Sleep -Seconds 1
-        $fwFilters = @(Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | Where-Object { $_.Program -ieq $ExePath })
+        $fwFilters = @(Get-NetFirewallApplicationFilter -ErrorAction SilentlyContinue | Where-Object {
+            -not [string]::IsNullOrWhiteSpace([string]$_.Program) -and
+            ([System.Environment]::ExpandEnvironmentVariables([string]$_.Program) -ieq $ExePath)
+        })
         foreach ($flt in $fwFilters) {
             $rules = @($flt | Get-NetFirewallRule -ErrorAction SilentlyContinue | Where-Object { $_.Direction -eq "Inbound" -and $_.Action -eq "Allow" })
             foreach ($rule in $rules) {
