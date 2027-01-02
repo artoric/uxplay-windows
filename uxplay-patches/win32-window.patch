@@ -13,6 +13,140 @@ diff --git a/renderers/CMakeLists.txt b/renderers/CMakeLists.txt
  target_link_libraries ( renderers PUBLIC airplay )
  
  # hacks to fix cmake confusion due to links in path with macOS FrameWorks
+diff --git a/renderers/audio_renderer.h b/renderers/audio_renderer.h
+--- a/renderers/audio_renderer.h
++++ b/renderers/audio_renderer.h
+@@ -38,6 +38,9 @@
+ void audio_renderer_stop();
+ void audio_renderer_render_buffer(unsigned char* data, int *data_len, unsigned short *seqnum, uint64_t *ntp_time);
+ void audio_renderer_set_volume(double volume);
++#ifdef _WIN32
++void audio_renderer_set_local_volume(double gain, bool muted);
++#endif
+ void audio_renderer_flush();
+ void audio_renderer_destroy();
+ unsigned int audio_renderer_listen(void *loop, int id);
+diff --git a/renderers/audio_renderer.c b/renderers/audio_renderer.c
+--- a/renderers/audio_renderer.c
++++ b/renderers/audio_renderer.c
+@@ -51,6 +51,45 @@
+ } audio_renderer_t ;
+ static audio_renderer_t *renderer_type[NFORMATS];
+ static audio_renderer_t *renderer = NULL;
++#ifdef _WIN32
++G_LOCK_DEFINE_STATIC(audio_vol_lock);
++static double audio_client_volume = 1.0;
++static double audio_local_gain = 0.5;
++static bool audio_local_muted = false;
++
++static void audio_renderer_apply_volume_all(void) {
++    GstElement *vols[NFORMATS] = { NULL };
++    double eff = 0.0;
++    gboolean is_muted = FALSE;
++    G_LOCK(audio_vol_lock);
++    is_muted = (audio_local_muted || audio_local_gain <= 0.0 || audio_client_volume <= 0.0) ? TRUE : FALSE;
++    eff = is_muted ? 0.0 : (audio_client_volume * audio_local_gain);
++    if (eff > 10.0) eff = 10.0;
++    if (eff < 0.0) eff = 0.0;
++    for (int i = 0; i < NFORMATS; i++) {
++        if (renderer_type[i] && renderer_type[i]->volume) {
++            vols[i] = GST_ELEMENT(gst_object_ref(renderer_type[i]->volume));
++        }
++    }
++    G_UNLOCK(audio_vol_lock);
++    for (int i = 0; i < NFORMATS; i++) {
++        if (vols[i]) {
++            g_object_set(vols[i], "volume", eff, "mute", is_muted, NULL);
++            gst_object_unref(vols[i]);
++        }
++    }
++}
++
++void audio_renderer_set_local_volume(double gain, bool muted) {
++    if (gain < 0.0) gain = 0.0;
++    if (gain > 2.0) gain = 2.0;
++    G_LOCK(audio_vol_lock);
++    audio_local_gain = gain;
++    audio_local_muted = muted;
++    G_UNLOCK(audio_vol_lock);
++    audio_renderer_apply_volume_all();
++}
++#endif
+ 
+ /* GStreamer Caps strings for Airplay-defined audio compression types (ct) */
+ 
+@@ -235,6 +274,9 @@
+         g_object_set(renderer_type[i]->appsrc, "caps", caps, "stream-type", 0, "is-live", TRUE, "format", GST_FORMAT_TIME, NULL);
+         gst_caps_unref(caps);
+         g_object_unref(clock);
+     }
++#ifdef _WIN32
++    audio_renderer_apply_volume_all();
++#endif
+ }
+ 
+@@ -293,12 +335,18 @@
+             renderer = renderer_type[id];
+             gst_element_set_state (renderer->pipeline, GST_STATE_PLAYING);
+             gst_audio_pipeline_base_time = gst_element_get_base_time(renderer->appsrc);
++#ifdef _WIN32
++            audio_renderer_apply_volume_all();
++#endif
+         }
+     } else if (id >= 0) {
+         logger_log(logger, LOGGER_INFO, "start audio connection, format %s", format[id]);
+         renderer = renderer_type[id];
+         gst_element_set_state (renderer->pipeline, GST_STATE_PLAYING);
+         gst_audio_pipeline_base_time = gst_element_get_base_time(renderer->appsrc);
++#ifdef _WIN32
++        audio_renderer_apply_volume_all();
++#endif
+     } else {
+         logger_log(logger, LOGGER_ERR, "unknown audio compression type ct = %d", *ct);
+     }
+@@ -374,22 +422,42 @@
+ void audio_renderer_set_volume(double volume) {
++#ifdef _WIN32
++    volume = (volume > 10.0) ? 10.0 : volume;
++    volume = (volume < 0.0) ? 0.0 : volume;
++    G_LOCK(audio_vol_lock);
++    audio_client_volume = volume;
++    G_UNLOCK(audio_vol_lock);
++    audio_renderer_apply_volume_all();
++#else
+     if (!renderer) {
+        return;
+     }
+     volume = (volume > 10.0) ? 10.0 : volume;
+     volume = (volume < 0.0) ? 0.0 : volume;
+     g_object_set(renderer->volume, "volume", volume, NULL);
++#endif
+ }
+ 
+ void audio_renderer_flush() {
+ }
+ 
+ void audio_renderer_destroy() {
+     audio_renderer_stop();
+     for (int i = 0; i < NFORMATS ; i++ ) {
+         gst_object_unref (renderer_type[i]->bus);
+         renderer_type[i]->bus = NULL;
++#ifdef _WIN32
++        GstElement *vol = NULL;
++        G_LOCK(audio_vol_lock);
++        vol = renderer_type[i]->volume;
++        renderer_type[i]->volume = NULL;
++        G_UNLOCK(audio_vol_lock);
++        if (vol) {
++            gst_object_unref (vol);
++        }
++#else
+         gst_object_unref (renderer_type[i]->volume);
+         renderer_type[i]->volume = NULL;
++#endif
+         gst_object_unref (renderer_type[i]->appsrc);
+         renderer_type[i]->appsrc = NULL;
+         gst_object_unref (renderer_type[i]->pipeline);
 diff --git a/renderers/video_renderer.h b/renderers/video_renderer.h
 --- a/renderers/video_renderer.h
 +++ b/renderers/video_renderer.h
@@ -21,7 +155,7 @@ diff --git a/renderers/video_renderer.h b/renderers/video_renderer.h
  bool video_renderer_eos_watch();
  void video_renderer_hls_set_volume(double volume);
 +#ifdef _WIN32
-+void video_renderer_win32_set_options(bool borderless, bool topmost, bool auto_resize, bool auto_landscape_fs, bool landscape_fill);
++void video_renderer_win32_set_options(bool borderless, bool topmost, bool auto_resize, bool auto_landscape_fs, bool landscape_fill, int initial_volume_pct);
 +#endif
  #ifdef __cplusplus
  }
@@ -29,21 +163,25 @@ diff --git a/renderers/video_renderer.h b/renderers/video_renderer.h
 diff --git a/renderers/video_renderer.c b/renderers/video_renderer.c
 --- a/renderers/video_renderer.c
 +++ b/renderers/video_renderer.c
-@@ -23,6 +23,13 @@
+@@ -23,6 +23,17 @@
  #include <gst/gst.h>
  #include <gst/app/gstappsrc.h>
  #include "video_renderer.h"
 +#ifdef _WIN32
 +#include <gst/video/videooverlay.h>
++#include "audio_renderer.h"
 +#include "win32_window.h"
 +static bool win32_overlay_enabled = false;
 +G_LOCK_DEFINE_STATIC(win32_sink);
 +static GstElement *win32_active_sink = NULL;
++static double win32_hls_client_volume = 1.0;
++static double win32_hls_local_gain = 0.5;
++static bool win32_hls_local_muted = false;
 +#endif
  
  #define SECOND_IN_NSECS 1000000000UL
  #define SECOND_IN_MICROSECS 1000000
-@@ -178,7 +185,90 @@
+@@ -178,7 +189,122 @@
      width = (unsigned short) *f_width;
      height = (unsigned short) *f_height;
      logger_log(logger, LOGGER_DEBUG, "begin video stream wxh = %dx%d; source %dx%d", width, height, width_source, height_source);
@@ -56,8 +194,40 @@ diff --git a/renderers/video_renderer.c b/renderers/video_renderer.c
 +}
 +
 +#ifdef _WIN32
-+void video_renderer_win32_set_options(bool borderless, bool topmost, bool auto_resize, bool auto_landscape_fs, bool landscape_fill) {
-+    win32_window_set_startup_options(borderless, topmost, auto_resize, auto_landscape_fs, landscape_fill);
++void video_renderer_win32_set_options(bool borderless, bool topmost, bool auto_resize, bool auto_landscape_fs, bool landscape_fill, int initial_volume_pct) {
++    if (initial_volume_pct < 0) initial_volume_pct = 0;
++    if (initial_volume_pct > 200) initial_volume_pct = 200;
++    G_LOCK(win32_sink);
++    win32_hls_local_gain = (double)initial_volume_pct / 100.0;
++    win32_hls_local_muted = (initial_volume_pct == 0);
++    G_UNLOCK(win32_sink);
++    win32_window_set_startup_options(borderless, topmost, auto_resize, auto_landscape_fs, landscape_fill, initial_volume_pct);
++}
++
++static void win32_apply_hls_volume_now(void) {
++    double eff = 0.0;
++    gboolean is_muted = FALSE;
++    G_LOCK(win32_sink);
++    is_muted = (win32_hls_local_muted || win32_hls_local_gain <= 0.0 || win32_hls_client_volume <= 0.0) ? TRUE : FALSE;
++    eff = is_muted ? 0.0 : (win32_hls_client_volume * win32_hls_local_gain);
++    if (eff > 10.0) eff = 10.0;
++    if (eff < 0.0) eff = 0.0;
++    G_UNLOCK(win32_sink);
++    if (renderer && !strcmp(renderer->codec, hls) && renderer->pipeline) {
++        g_object_set(renderer->pipeline, "volume", eff, "mute", is_muted, NULL);
++    }
++}
++
++static void win32_apply_local_volume(float gain, bool muted) {
++    double g = (double)gain;
++    if (g < 0.0) g = 0.0;
++    if (g > 2.0) g = 2.0;
++    G_LOCK(win32_sink);
++    win32_hls_local_gain = g;
++    win32_hls_local_muted = muted;
++    G_UNLOCK(win32_sink);
++    audio_renderer_set_local_volume(g, muted);
++    win32_apply_hls_volume_now();
 +}
 +
 +static void win32_apply_sink_transform(bool cover_fill, float scale_x, float scale_y) {
@@ -135,7 +305,7 @@ diff --git a/renderers/video_renderer.c b/renderers/video_renderer.c
  
  GstElement *make_video_sink(const char *videosink, const char *videosink_options) {
      /* used to build a videosink for playbin, using the user-specified string "videosink" */ 
-@@ -261,6 +351,14 @@
+@@ -261,6 +387,15 @@
  
      logger = render_logger;
      logger_debug = (logger_get_level(logger) >= LOGGER_DEBUG);
@@ -144,13 +314,14 @@ diff --git a/renderers/video_renderer.c b/renderers/video_renderer.c
 +    if (win32_overlay_enabled) {
 +        win32_window_set_debug(logger_debug);
 +        win32_window_set_transform_callback(win32_apply_sink_transform);
++        win32_window_set_volume_callback(win32_apply_local_volume);
 +        win32_window_configure(server_name, initial_fullscreen);
 +    }
 +#endif
      hls_seek_enabled = FALSE;
      hls_playing = FALSE;
      hls_seek_start = -1;
-@@ -465,6 +563,11 @@
+@@ -465,6 +600,11 @@
          }
  #endif
          renderer_type[i]->bus = gst_element_get_bus(renderer_type[i]->pipeline);	
@@ -162,7 +333,7 @@ diff --git a/renderers/video_renderer.c b/renderers/video_renderer.c
          gst_element_set_state (renderer_type[i]->pipeline, GST_STATE_READY);
          GstState state;
          GstStateChangeReturn ret = gst_element_get_state (renderer_type[i]->pipeline, &state, NULL, 100 * GST_MSECOND);
-@@ -742,6 +845,14 @@
+@@ -742,6 +882,14 @@
              gst_object_unref (renderer->textsrc);
              renderer->textsrc = NULL;
          }	
@@ -177,7 +348,7 @@ diff --git a/renderers/video_renderer.c b/renderers/video_renderer.c
          gst_object_unref(renderer->bus);
          gst_object_unref(renderer->pipeline);
  #ifdef X_DISPLAY_FIX
-@@ -766,6 +877,15 @@
+@@ -766,6 +914,16 @@
              video_renderer_destroy_instance(renderer_type[i]);
          }
      }
@@ -187,13 +358,14 @@ diff --git a/renderers/video_renderer.c b/renderers/video_renderer.c
 +    G_UNLOCK(win32_sink);
 +    if (win32_overlay_enabled) {
 +        win32_window_set_transform_callback(NULL);
++        win32_window_set_volume_callback(NULL);
 +        win32_window_detach();
 +    }
 +#endif
  }
  
  static void get_stream_status_name(GstStreamStatusType type, char *name, size_t len) {
-@@ -849,7 +969,15 @@
+@@ -849,7 +1007,15 @@
          }
      }
  
@@ -209,10 +381,28 @@ diff --git a/renderers/video_renderer.c b/renderers/video_renderer.c
          gchar *name = NULL;
          GstElement *element = NULL;
          gchar type_name[8] = { 0 };
+@@ -1184,8 +1350,17 @@
+ void video_renderer_hls_set_volume(double volume) {
++#ifdef _WIN32
++    volume = (volume > 10.0) ? 10.0 : volume;
++    volume = (volume < 0.0) ? 0.0 : volume;
++    G_LOCK(win32_sink);
++    win32_hls_client_volume = volume;
++    G_UNLOCK(win32_sink);
++    win32_apply_hls_volume_now();
++#else
+     if (!renderer || strcmp(renderer->codec, hls)) {
+        return;
+     }
+     volume = (volume > 10.0) ? 10.0 : volume;
+     volume = (volume < 0.0) ? 0.0 : volume;
+     g_object_set(renderer->pipeline, "volume", volume, NULL);
++#endif
+ }
 diff --git a/uxplay.cpp b/uxplay.cpp
 --- a/uxplay.cpp
 +++ b/uxplay.cpp
-@@ -139,6 +139,13 @@
+@@ -139,6 +139,16 @@
  static unsigned char audio_type = 0x00;
  static unsigned char previous_audio_type = 0x00;
  static bool fullscreen = false;
@@ -222,11 +412,14 @@ diff --git a/uxplay.cpp b/uxplay.cpp
 +static bool win32_auto_resize = true;
 +static bool win32_auto_landscape_fs = true;
 +static bool win32_landscape_fill = true;
++static int win32_initial_volume_pct = 50;
++static unsigned int win32_idle_timeout_sec = 600;
++static unsigned int win32_idle_seconds = 0;
 +#endif
  static bool render_coverart = false;
  static std::string coverart_filename = "";
  static std::string metadata_filename = "";
-@@ -226,9 +233,243 @@
+@@ -226,9 +236,244 @@
  
  /* logging */
  
@@ -250,6 +443,7 @@ diff --git a/uxplay.cpp b/uxplay.cpp
 +        return true;
 +    }
 +    if (win32_ci_contains(msg, "[win32_window]") ||
++        win32_ci_contains(msg, "[win32_idle]") ||
 +        win32_ci_contains(msg, "begin video stream") ||
 +        win32_ci_contains(msg, "gstreamer")) {
 +        return false;
@@ -470,7 +664,7 @@ diff --git a/uxplay.cpp b/uxplay.cpp
      switch (level) {
      case 0:
      case 1:
-@@ -242,10 +483,14 @@
+@@ -242,10 +487,14 @@
      default:
          break;
      }
@@ -485,7 +679,34 @@ diff --git a/uxplay.cpp b/uxplay.cpp
  }
  
  #define LOGD(...) log(LOGGER_DEBUG, __VA_ARGS__)
-@@ -940,6 +1185,13 @@
+@@ -533,5 +782,8 @@
+ static gboolean feedback_callback(gpointer loop) {
+     if (open_connections) {
++#ifdef _WIN32
++        win32_idle_seconds = 0;
++#endif
+         if (missed_feedback_limit && missed_feedback > missed_feedback_limit) {
+             LOGI("***ERROR lost connection with client (network problem?)");
+             LOGI("   Interval since last client feedback request exceeds limit of %u seconds", missed_feedback_limit);
+@@ -551,6 +803,17 @@
+         missed_feedback++;
+     } else {
+         missed_feedback = 0;
++#ifdef _WIN32
++        if (win32_idle_timeout_sec > 0) {
++            win32_idle_seconds++;
++            if (win32_idle_seconds >= win32_idle_timeout_sec) {
++                LOGI("[win32_idle] No mirroring session for %u seconds; stopping UxPlay.", win32_idle_seconds);
++                relaunch_video = false;
++                g_main_loop_quit((GMainLoop *) loop);
++                return FALSE;
++            }
++        }
++#endif
+     }
+     return TRUE;
+ }
+@@ -940,6 +1203,15 @@
      printf("          default 1920x1080[@60] (or 3840x2160[@60] with -h265 option)\n");
      printf("-o        Set display \"overscanned\" mode on (not usually needed)\n");
      printf("-fs       Full-screen (only with X11, Wayland, VAAPI, D3D11/12, kms)\n");
@@ -495,11 +716,13 @@ diff --git a/uxplay.cpp b/uxplay.cpp
 +    printf("-noautoresize Disable automatic window resize on rotation (Windows)\n");
 +    printf("-noautofs Disable automatic fullscreen on landscape (Windows)\n");
 +    printf("-nofill   Disable automatic landscape fullscreen fill/crop (Windows)\n");
++    printf("-gain <p> Set initial local audio volume percent [0..200], default 50 (Windows)\n");
++    printf("-idle <s> Auto-stop UxPlay after <s> idle seconds with no client, 0=off, default 600 (Windows)\n");
 +#endif
      printf("-p        Use legacy ports UDP 6000:6001:7011 TCP 7000:7001:7100\n");
      printf("-p n      Use TCP and UDP ports n,n+1,n+2. range %d-%d\n", LOWEST_ALLOWED_PORT, HIGHEST_PORT);
      printf("          use \"-p n1,n2,n3\" to set each port, \"n1,n2\" for n3 = n2+1\n");
-@@ -1440,6 +1692,18 @@
+@@ -1440,6 +1712,36 @@
              exit(1);
          } else if (arg == "-fs" ) {
              fullscreen = true;
@@ -514,11 +737,38 @@ diff --git a/uxplay.cpp b/uxplay.cpp
 +            win32_auto_landscape_fs = false;
 +        } else if (arg == "-nofill") {
 +            win32_landscape_fill = false;
++        } else if (arg == "-gain") {
++            char *end = NULL;
++            long val = (i < argc - 1) ? strtol(argv[i + 1], &end, 10) : -1;
++            if (i >= argc - 1 || !argv[i + 1][0] || !end || *end != '\0' || val < 0 || val > 200) {
++                fprintf(stderr, "invalid \"-gain\" value: must be integer 0..200\n");
++                exit(1);
++            }
++            win32_initial_volume_pct = (int)val;
++            i++;
++        } else if (arg == "-idle") {
++            char *end = NULL;
++            unsigned long val = (i < argc - 1) ? strtoul(argv[i + 1], &end, 10) : 0;
++            if (i >= argc - 1 || !argv[i + 1][0] || argv[i + 1][0] == '-' || !end || *end != '\0' || val > 86400UL) {
++                fprintf(stderr, "invalid \"-idle\" value: must be integer seconds 0..86400\n");
++                exit(1);
++            }
++            win32_idle_timeout_sec = (unsigned int)val;
++            i++;
 +#endif
          } else if (arg == "-FPSdata") {
              show_client_FPS_data = true;
          } else if (arg == "-reset") {
-@@ -2944,11 +3208,10 @@
+@@ -2225,5 +2527,8 @@
+ extern "C" void conn_init (void *cls) {
+     open_connections++;
++#ifdef _WIN32
++    win32_idle_seconds = 0;
++#endif
+     LOGD("Open connections: %i", open_connections);
+     //video_renderer_update_background(1);
+ }
+@@ -2944,11 +3249,10 @@
      }
  
      
@@ -533,7 +783,7 @@ diff --git a/uxplay.cpp b/uxplay.cpp
  #endif
  
      LOGI("UxPlay %s: An Open-Source AirPlay mirroring and audio-streaming server.", VERSION);
-@@ -3046,6 +3309,7 @@
+@@ -3046,6 +3350,7 @@
          }
      }
  
@@ -541,7 +791,7 @@ diff --git a/uxplay.cpp b/uxplay.cpp
      if (videosink == "d3d11videosink"  && videosink_options.empty() && use_video) {
          if (fullscreen) {
              videosink_options.append(" fullscreen-toggle-mode=GST_D3D11_WINDOW_FULLSCREEN_TOGGLE_MODE_PROPERTY fullscreen=TRUE ");
-@@ -3062,7 +3326,8 @@
+@@ -3062,7 +3367,8 @@
              videosink_options.append(" fullscreen-on-alt-enter=TRUE ");
              LOGI("Use Alt-Enter key combination to toggle into/out of full-screen mode");
          }
@@ -551,12 +801,18 @@ diff --git a/uxplay.cpp b/uxplay.cpp
  
      if (bt709_fix && use_video) {
          video_parser.append(" ! ");
-@@ -3141,6 +3406,9 @@
+@@ -3138,9 +3444,15 @@
+     if (use_audio) {
+         audio_renderer_init(render_logger, audiosink.c_str(), &audio_sync, &video_sync, audio_rtp_pipeline.c_str());
++#ifdef _WIN32
++        audio_renderer_set_local_volume((double)win32_initial_volume_pct / 100.0, win32_initial_volume_pct == 0);
++#endif
+     } else {
          LOGI("audio_disabled");
      }
      if (use_video) {
 +#ifdef _WIN32
-+        video_renderer_win32_set_options(win32_borderless, win32_ontop, win32_auto_resize, win32_auto_landscape_fs, win32_landscape_fill);
++        video_renderer_win32_set_options(win32_borderless, win32_ontop, win32_auto_resize, win32_auto_landscape_fs, win32_landscape_fill, win32_initial_volume_pct);
 +#endif
          video_renderer_init(render_logger, server_name.c_str(), videoflip, video_parser.c_str(), rtp_pipeline.c_str(),
                              video_decoder.c_str(), video_converter.c_str(), videosink.c_str(),

@@ -46,6 +46,13 @@
 #define IDM_CLOSE            1010
 #define IDM_AUTO_LANDSCAPE_FS 1011
 #define IDM_LANDSCAPE_FILL   1012
+#define IDM_VOL_MUTE         1013
+#define IDM_VOL_25           1014
+#define IDM_VOL_50           1015
+#define IDM_VOL_75           1016
+#define IDM_VOL_100          1017
+#define IDM_VOL_150          1018
+#define IDM_VOL_200          1019
 
 #define PROP_CHILD_ORIG      L"UXPLAY_CHILD_ORIG"
 #define PROP_CHILD_UNICODE   L"UXPLAY_CHILD_UNICODE"
@@ -67,6 +74,7 @@ typedef struct {
     bool startup_auto_resize;
     bool startup_auto_landscape_fs;
     bool startup_landscape_fill;
+    int startup_volume_pct;
     bool configured_once;
 
     bool borderless;
@@ -79,8 +87,12 @@ typedef struct {
     bool pending_resize_on_exit_fs;
     bool debug_enabled;
     int opacity_pct;
+    int volume_pct;
+    bool volume_muted;
+    int wheel_accum;
 
     win32_transform_cb_t transform_cb;
+    win32_volume_cb_t volume_cb;
     bool applied_transform_valid;
     bool applied_cover;
     float applied_sx;
@@ -126,6 +138,10 @@ static BOOL CALLBACK init_cs_once(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     g_state.landscape_fill = true;
     g_state.startup_landscape_fill = true;
     g_state.opacity_pct = 100;
+    g_state.startup_volume_pct = 50;
+    g_state.volume_pct = 50;
+    g_state.volume_muted = false;
+    g_state.wheel_accum = 0;
     g_state.video_w = 1280;
     g_state.video_h = 720;
     return TRUE;
@@ -633,6 +649,59 @@ static void hook_child_windows(HWND hwnd) {
     }
 }
 
+static void update_window_title(HWND hwnd) {
+    if (!hwnd || !IsWindow(hwnd)) {
+        return;
+    }
+    char sname[256];
+    int pct = 50;
+    bool muted = false;
+    EnterCriticalSection(&g_state.cs);
+    memcpy(sname, g_state.server_name, sizeof(sname));
+    sname[sizeof(sname) - 1] = '\0';
+    pct = g_state.volume_pct;
+    muted = g_state.volume_muted;
+    LeaveCriticalSection(&g_state.cs);
+
+    wchar_t base[300];
+    if (sname[0] != '\0') {
+        wchar_t wsname[256];
+        int n = MultiByteToWideChar(CP_UTF8, 0, sname, -1, wsname, 256);
+        if (n > 0) {
+            swprintf(base, sizeof(base) / sizeof(base[0]), L"UxPlay - %ls", wsname);
+        } else {
+            wcscpy(base, L"UxPlay");
+        }
+    } else {
+        wcscpy(base, L"UxPlay");
+    }
+
+    wchar_t title[340];
+    if (muted || pct == 0) {
+        swprintf(title, sizeof(title) / sizeof(title[0]), L"%ls [Muted]", base);
+    } else {
+        swprintf(title, sizeof(title) / sizeof(title[0]), L"%ls [Vol: %d%%]", base, pct);
+    }
+    SetWindowTextW(hwnd, title);
+}
+
+static void apply_volume(HWND hwnd) {
+    win32_volume_cb_t cb = NULL;
+    int pct = 50;
+    bool muted = false;
+    EnterCriticalSection(&g_state.cs);
+    cb = g_state.volume_cb;
+    pct = g_state.volume_pct;
+    muted = g_state.volume_muted;
+    LeaveCriticalSection(&g_state.cs);
+
+    if (cb) {
+        cb((float)pct / 100.0f, muted);
+    }
+    update_window_title(hwnd);
+    win32_log("volume=%d%% muted=%d", pct, muted ? 1 : 0);
+}
+
 static void show_context_menu(HWND hwnd, int x, int y) {
     if (g_state.in_context_menu) {
         return;
@@ -640,11 +709,50 @@ static void show_context_menu(HWND hwnd, int x, int y) {
     g_state.rbutton_down = false;
 
     HMENU menu = CreatePopupMenu();
+    HMENU vol_menu = CreatePopupMenu();
     HMENU opacity_menu = CreatePopupMenu();
-    if (!menu || !opacity_menu) {
+    if (!menu || !vol_menu || !opacity_menu) {
         if (menu) DestroyMenu(menu);
+        if (vol_menu) DestroyMenu(vol_menu);
         if (opacity_menu) DestroyMenu(opacity_menu);
         return;
+    }
+
+    int cur_vol = 50;
+    bool cur_muted = false;
+    EnterCriticalSection(&g_state.cs);
+    cur_vol = g_state.volume_pct;
+    cur_muted = g_state.volume_muted;
+    LeaveCriticalSection(&g_state.cs);
+
+    AppendMenuW(vol_menu,
+        MF_STRING | ((cur_muted || cur_vol == 0) ? MF_CHECKED : 0),
+        IDM_VOL_MUTE, L"Mute");
+    AppendMenuW(vol_menu, MF_SEPARATOR, 0, NULL);
+    AppendMenuW(vol_menu,
+        MF_STRING | ((!cur_muted && cur_vol == 25) ? MF_CHECKED : 0),
+        IDM_VOL_25, L"25%");
+    AppendMenuW(vol_menu,
+        MF_STRING | ((!cur_muted && cur_vol == 50) ? MF_CHECKED : 0),
+        IDM_VOL_50, L"50% (Default)");
+    AppendMenuW(vol_menu,
+        MF_STRING | ((!cur_muted && cur_vol == 75) ? MF_CHECKED : 0),
+        IDM_VOL_75, L"75%");
+    AppendMenuW(vol_menu,
+        MF_STRING | ((!cur_muted && cur_vol == 100) ? MF_CHECKED : 0),
+        IDM_VOL_100, L"100%");
+    AppendMenuW(vol_menu,
+        MF_STRING | ((!cur_muted && cur_vol == 150) ? MF_CHECKED : 0),
+        IDM_VOL_150, L"150%");
+    AppendMenuW(vol_menu,
+        MF_STRING | ((!cur_muted && cur_vol == 200) ? MF_CHECKED : 0),
+        IDM_VOL_200, L"200%");
+
+    wchar_t vol_label[64];
+    if (cur_muted || cur_vol == 0) {
+        wcscpy(vol_label, L"Volume (Muted)");
+    } else {
+        swprintf(vol_label, sizeof(vol_label) / sizeof(vol_label[0]), L"Volume (%d%%)", cur_vol);
     }
 
     AppendMenuW(opacity_menu,
@@ -672,6 +780,7 @@ static void show_context_menu(HWND hwnd, int x, int y) {
         IDM_AUTO_LANDSCAPE_FS, L"Auto-Fullscreen on Landscape");
     AppendMenuW(menu, MF_STRING | (g_state.landscape_fill ? MF_CHECKED : 0),
         IDM_LANDSCAPE_FILL, L"Fill Landscape Fullscreen");
+    AppendMenuW(menu, MF_POPUP, (UINT_PTR)vol_menu, vol_label);
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)opacity_menu, L"Opacity");
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING, IDM_RESET_SIZE, L"Reset Window Size");
@@ -719,6 +828,30 @@ static void show_context_menu(HWND hwnd, int x, int y) {
         g_state.landscape_fill = !g_state.landscape_fill;
         apply_sink_transform(hwnd);
         break;
+    case IDM_VOL_MUTE:
+        EnterCriticalSection(&g_state.cs);
+        g_state.volume_muted = !g_state.volume_muted;
+        if (!g_state.volume_muted && g_state.volume_pct == 0) {
+            g_state.volume_pct = 50;
+        }
+        LeaveCriticalSection(&g_state.cs);
+        apply_volume(hwnd);
+        break;
+    case IDM_VOL_25:
+    case IDM_VOL_50:
+    case IDM_VOL_75:
+    case IDM_VOL_100:
+    case IDM_VOL_150:
+    case IDM_VOL_200: {
+        static const int kVolPresets[] = { 25, 50, 75, 100, 150, 200 };
+        int preset = kVolPresets[cmd - IDM_VOL_25];
+        EnterCriticalSection(&g_state.cs);
+        g_state.volume_muted = false;
+        g_state.volume_pct = preset;
+        LeaveCriticalSection(&g_state.cs);
+        apply_volume(hwnd);
+        break;
+    }
     case IDM_OPACITY_100:
         apply_opacity(hwnd, 100);
         break;
@@ -818,43 +951,36 @@ static void handle_wm_sizing(HWND hwnd, WPARAM edge, RECT *rc) {
 }
 
 static void handle_mouse_wheel(HWND hwnd, int delta) {
-    if (g_state.fullscreen || delta == 0) {
+    if (delta == 0) {
         return;
     }
-    double steps = (double)delta / (double)WHEEL_DELTA;
-    double factor = pow(1.05, steps);
-
-    RECT cr;
-    if (!GetClientRect(hwnd, &cr)) {
-        return;
-    }
-    int cw = cr.right - cr.left;
-    int ch = cr.bottom - cr.top;
-    if (cw <= 0 || ch <= 0) {
-        return;
-    }
-
-    int vw, vh;
+    int steps = 0;
     EnterCriticalSection(&g_state.cs);
-    vw = g_state.video_w;
-    vh = g_state.video_h;
+    g_state.wheel_accum += delta;
+    steps = g_state.wheel_accum / WHEEL_DELTA;
+    if (steps != 0) {
+        g_state.wheel_accum -= steps * WHEEL_DELTA;
+        if (steps > 0 && g_state.volume_muted) {
+            g_state.volume_muted = false;
+            if (g_state.volume_pct == 0) {
+                g_state.volume_pct = 5 * steps;
+            } else {
+                g_state.volume_pct += 5 * steps;
+            }
+        } else {
+            g_state.volume_pct += 5 * steps;
+        }
+        if (g_state.volume_pct < 0) {
+            g_state.volume_pct = 0;
+        } else if (g_state.volume_pct > 200) {
+            g_state.volume_pct = 200;
+        }
+    }
     LeaveCriticalSection(&g_state.cs);
-    if (vw <= 0) vw = cw;
-    if (vh <= 0) vh = ch;
 
-    int new_cw = (int)lround((double)cw * factor);
-    int new_ch = (int)lround((double)new_cw * (double)vh / (double)vw);
-
-    DWORD style = current_windowed_style();
-    DWORD ex_style = (DWORD)GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
-    RECT rc;
-    compute_rect_for_client(hwnd, style, ex_style, new_cw, new_ch, false, &rc);
-    SetWindowPos(
-        hwnd,
-        g_state.topmost ? HWND_TOPMOST : HWND_NOTOPMOST,
-        rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top,
-        SWP_NOACTIVATE);
-    update_saved_geometry(hwnd);
+    if (steps != 0) {
+        apply_volume(hwnd);
+    }
 }
 
 static LRESULT CALLBACK host_wndproc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
@@ -1181,6 +1307,7 @@ static HWND create_host_window_on_ui(int init_w, int init_h) {
     g_state.cursor_hidden = false;
     g_state.applied_transform_valid = false;
     g_state.last_orient = has_real ? ((vh > vw) ? 1 : 2) : 0;
+    update_window_title(hwnd);
 
     if (g_state.opacity_pct < 100) {
         apply_opacity(hwnd, g_state.opacity_pct);
@@ -1284,20 +1411,25 @@ static void ensure_ui_thread(void) {
     LeaveCriticalSection(&g_state.cs);
 }
 
-void win32_window_set_startup_options(bool borderless, bool topmost, bool auto_resize, bool auto_landscape_fs, bool landscape_fill) {
+void win32_window_set_startup_options(bool borderless, bool topmost, bool auto_resize, bool auto_landscape_fs, bool landscape_fill, int initial_volume_pct) {
     ensure_cs_init();
+    if (initial_volume_pct < 0) initial_volume_pct = 0;
+    if (initial_volume_pct > 200) initial_volume_pct = 200;
     EnterCriticalSection(&g_state.cs);
     g_state.startup_borderless = borderless;
     g_state.startup_topmost = topmost;
     g_state.startup_auto_resize = auto_resize;
     g_state.startup_auto_landscape_fs = auto_landscape_fs;
     g_state.startup_landscape_fill = landscape_fill;
+    g_state.startup_volume_pct = initial_volume_pct;
     if (!g_state.configured_once) {
         g_state.borderless = borderless;
         g_state.topmost = topmost;
         g_state.auto_resize = auto_resize;
         g_state.auto_landscape_fs = auto_landscape_fs;
         g_state.landscape_fill = landscape_fill;
+        g_state.volume_pct = initial_volume_pct;
+        g_state.volume_muted = (initial_volume_pct == 0);
     }
     LeaveCriticalSection(&g_state.cs);
 }
@@ -1307,6 +1439,13 @@ void win32_window_set_transform_callback(win32_transform_cb_t cb) {
     EnterCriticalSection(&g_state.cs);
     g_state.transform_cb = cb;
     g_state.applied_transform_valid = false;
+    LeaveCriticalSection(&g_state.cs);
+}
+
+void win32_window_set_volume_callback(win32_volume_cb_t cb) {
+    ensure_cs_init();
+    EnterCriticalSection(&g_state.cs);
+    g_state.volume_cb = cb;
     LeaveCriticalSection(&g_state.cs);
 }
 
@@ -1332,6 +1471,8 @@ void win32_window_configure(const char *server_name, bool initial_fullscreen) {
         g_state.auto_resize = g_state.startup_auto_resize;
         g_state.auto_landscape_fs = g_state.startup_auto_landscape_fs;
         g_state.landscape_fill = g_state.startup_landscape_fill;
+        g_state.volume_pct = g_state.startup_volume_pct;
+        g_state.volume_muted = (g_state.startup_volume_pct == 0);
         g_state.fullscreen = initial_fullscreen;
         g_state.configured_once = true;
     }

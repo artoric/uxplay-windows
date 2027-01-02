@@ -28,6 +28,83 @@ index 6486f1e..64fc404 100644
      UDS_LOG_ANSWER_EVENT(isMDNSQuestion ? MDNS_LOG_CATEGORY_MDNS : MDNS_LOG_CATEGORY_DEFAULT, MDNS_LOG_DEFAULT,
          req, question, answer, mDNSfalse, "DNSServiceResolve result", AddRecord);
  
+@@ -6317,6 +6322,11 @@ mDNSexport mDNSs32 udsserver_idle(mDNSs32 nextevent)
+     }
+     return nextevent;
+ }
++
++mDNSexport mDNSBool udsserver_has_active_requests(void)
++{
++    return (all_requests != NULL) ? mDNStrue : mDNSfalse;
++}
+ 
+ struct CompileTimeAssertionChecks_uds_daemon
+ {
+diff --git a/mDNSShared/uds_daemon.h b/mDNSShared/uds_daemon.h
+--- a/mDNSShared/uds_daemon.h
++++ b/mDNSShared/uds_daemon.h
+@@ -234,6 +234,7 @@
+ extern int udsserver_init(dnssd_sock_t skts[], size_t count);
+ extern mDNSs32 udsserver_idle(mDNSs32 nextevent);
++extern mDNSBool udsserver_has_active_requests(void);
+ extern void udsserver_info_dump_to_fd(int fd);
+ extern void udsserver_handle_configchange(mDNS *const m);
+ extern int udsserver_exit(void);    // should be called prior to app exit
+ extern void LogMcastStateInfo(mDNSBool mflag, mDNSBool start, mDNSBool mstatelog);
+diff --git a/mDNSWindows/SystemService/Service.c b/mDNSWindows/SystemService/Service.c
+--- a/mDNSWindows/SystemService/Service.c
++++ b/mDNSWindows/SystemService/Service.c
+@@ -1339,6 +1339,9 @@ static OSStatus	ServiceSpecificRun( int argc, LPTSTR argv[] )
+ {
+ 	mDNSBool done = mDNSfalse;
+ 	mStatus err = mStatus_NoError;
++	mDNSBool hadActiveClients = mDNSfalse;
++	mDNSBool idleStopTriggered = mDNSfalse;
++	ULONGLONG idleStartTick = 0;
+ 	
+ 	DEBUG_UNUSED( argc );
+ 	DEBUG_UNUSED( argv );
+@@ -1389,6 +1392,40 @@ static OSStatus	ServiceSpecificRun( int argc, LPTSTR argv[] )
+ 				RepeatedBusy = 0;
+ 			}
+ 		}
++
++		if ( udsserver_has_active_requests() )
++		{
++			hadActiveClients = mDNStrue;
++			idleStartTick = 0;
++		}
++		else if ( !gMDNSRecord.ShutdownTime && !idleStopTriggered )
++		{
++			ULONGLONG nowTick = GetTickCount64();
++			ULONGLONG timeoutMs = hadActiveClients ? ( 60ULL * 1000ULL ) : ( 10ULL * 60ULL * 1000ULL );
++			if ( idleStartTick == 0 )
++			{
++				idleStartTick = nowTick;
++			}
++			else
++			{
++				ULONGLONG elapsed = nowTick - idleStartTick;
++				if ( elapsed >= timeoutMs )
++				{
++					idleStopTriggered = mDNStrue;
++					ReportStatus( EVENTLOG_INFORMATION_TYPE, "Idle timeout reached (%lu s without active clients); stopping service\n", (unsigned long)( timeoutMs / 1000ULL ) );
++					ServiceStop();
++					nextTimerEvent = 1;
++				}
++				else
++				{
++					ULONGLONG remaining = timeoutMs - elapsed;
++					if ( remaining < (ULONGLONG) nextTimerEvent )
++					{
++						nextTimerEvent = (mDNSs32)( remaining > 0 ? remaining : 1 );
++					}
++				}
++			}
++		}
+ 
+ 		if ( gMDNSRecord.ShutdownTime )
+ 		{
 diff --git a/mDNSWindows/SystemService/mDNSResponder.vcxproj b/mDNSWindows/SystemService/mDNSResponder.vcxproj
 index 47f2708..d4fbe33 100644
 --- a/mDNSWindows/SystemService/mDNSResponder.vcxproj
