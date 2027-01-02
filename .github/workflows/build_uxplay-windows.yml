@@ -278,15 +278,17 @@ jobs:
           Copy-Item -Path (Join-Path $artifactDir "*") -Destination $internalDir -Recurse -Force
           Copy-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE "icon.ico") -Destination $internalDir -Force
           Copy-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE "LICENSE.md") -Destination $distDir -Force
+          Copy-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE "README-PORTABLE.md") -Destination (Join-Path $distDir "README.md") -Force
           Copy-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE "bonjour-sdk\Bin\x64\mDNSResponder.exe") -Destination (Join-Path $distDir "mDNSResponder.exe") -Force
           Copy-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE "install-bonjour.ps1") -Destination (Join-Path $distDir "install-bonjour.ps1") -Force
 
           $trayExe = Join-Path $distDir "uxplay-windows.exe"
           $mdnsExe = Join-Path $distDir "mDNSResponder.exe"
           $installScript = Join-Path $distDir "install-bonjour.ps1"
+          $readmeFile = Join-Path $distDir "README.md"
           $uxplayExe = Join-Path $internalDir "bin\uxplay.exe"
           $dnssdDll = Join-Path $internalDir "bin\dnssd.dll"
-          foreach ($f in @($trayExe, $mdnsExe, $installScript, $uxplayExe, $dnssdDll)) {
+          foreach ($f in @($trayExe, $mdnsExe, $installScript, $readmeFile, $uxplayExe, $dnssdDll)) {
             if (-not (Test-Path -LiteralPath $f)) {
               throw "Missing expected output in ${distDir}: $f"
             }
