@@ -21,7 +21,7 @@ diff --git a/renderers/video_renderer.h b/renderers/video_renderer.h
  bool video_renderer_eos_watch();
  void video_renderer_hls_set_volume(double volume);
 +#ifdef _WIN32
-+void video_renderer_win32_set_options(bool borderless, bool topmost, bool auto_resize, bool auto_landscape_fs);
++void video_renderer_win32_set_options(bool borderless, bool topmost, bool auto_resize, bool auto_landscape_fs, bool landscape_fill);
 +#endif
  #ifdef __cplusplus
  }
@@ -29,7 +29,7 @@ diff --git a/renderers/video_renderer.h b/renderers/video_renderer.h
 diff --git a/renderers/video_renderer.c b/renderers/video_renderer.c
 --- a/renderers/video_renderer.c
 +++ b/renderers/video_renderer.c
-@@ -23,6 +23,11 @@
+@@ -23,6 +23,13 @@
  #include <gst/gst.h>
  #include <gst/app/gstappsrc.h>
  #include "video_renderer.h"
@@ -37,11 +37,13 @@ diff --git a/renderers/video_renderer.c b/renderers/video_renderer.c
 +#include <gst/video/videooverlay.h>
 +#include "win32_window.h"
 +static bool win32_overlay_enabled = false;
++G_LOCK_DEFINE_STATIC(win32_sink);
++static GstElement *win32_active_sink = NULL;
 +#endif
  
  #define SECOND_IN_NSECS 1000000000UL
  #define SECOND_IN_MICROSECS 1000000
-@@ -178,7 +183,63 @@
+@@ -178,7 +185,90 @@
      width = (unsigned short) *f_width;
      height = (unsigned short) *f_height;
      logger_log(logger, LOGGER_DEBUG, "begin video stream wxh = %dx%d; source %dx%d", width, height, width_source, height_source);
@@ -54,8 +56,31 @@ diff --git a/renderers/video_renderer.c b/renderers/video_renderer.c
 +}
 +
 +#ifdef _WIN32
-+void video_renderer_win32_set_options(bool borderless, bool topmost, bool auto_resize, bool auto_landscape_fs) {
-+    win32_window_set_startup_options(borderless, topmost, auto_resize, auto_landscape_fs);
++void video_renderer_win32_set_options(bool borderless, bool topmost, bool auto_resize, bool auto_landscape_fs, bool landscape_fill) {
++    win32_window_set_startup_options(borderless, topmost, auto_resize, auto_landscape_fs, landscape_fill);
++}
++
++static void win32_apply_sink_transform(bool cover_fill, float scale_x, float scale_y) {
++    GstElement *sink = NULL;
++    G_LOCK(win32_sink);
++    if (win32_active_sink) {
++        sink = GST_ELEMENT(gst_object_ref(win32_active_sink));
++    }
++    G_UNLOCK(win32_sink);
++    if (!sink) return;
++
++    GObjectClass *klass = G_OBJECT_GET_CLASS(sink);
++    if (g_object_class_find_property(klass, "force-aspect-ratio") &&
++        g_object_class_find_property(klass, "ortho") &&
++        g_object_class_find_property(klass, "scale-x") &&
++        g_object_class_find_property(klass, "scale-y")) {
++        if (cover_fill && scale_x > 1.001f && scale_y >= 0.999f) {
++            g_object_set(sink, "ortho", (gboolean)TRUE, "scale-x", (gfloat)scale_x, "scale-y", (gfloat)scale_y, "force-aspect-ratio", (gboolean)FALSE, NULL);
++        } else {
++            g_object_set(sink, "ortho", (gboolean)FALSE, "scale-x", (gfloat)1.0f, "scale-y", (gfloat)1.0f, "force-aspect-ratio", (gboolean)TRUE, NULL);
++        }
++    }
++    gst_object_unref(sink);
 +}
 +
 +static void on_sink_caps_notify(GObject *obj, GParamSpec *pspec, gpointer user_data) {
@@ -89,6 +114,10 @@ diff --git a/renderers/video_renderer.c b/renderers/video_renderer.c
 +    uintptr_t hwnd = win32_window_acquire_hwnd((int)width, (int)height);
 +    if (hwnd != 0) {
 +        gst_video_overlay_set_window_handle(GST_VIDEO_OVERLAY(GST_MESSAGE_SRC(message)), (guintptr)hwnd);
++        G_LOCK(win32_sink);
++        gst_clear_object(&win32_active_sink);
++        win32_active_sink = GST_ELEMENT(gst_object_ref(GST_MESSAGE_SRC(message)));
++        G_UNLOCK(win32_sink);
 +        GstPad *sinkpad = gst_element_get_static_pad(GST_ELEMENT(GST_MESSAGE_SRC(message)), "sink");
 +        if (sinkpad) {
 +            g_signal_handlers_disconnect_by_func(sinkpad, (gpointer)on_sink_caps_notify, NULL);
@@ -106,7 +135,7 @@ diff --git a/renderers/video_renderer.c b/renderers/video_renderer.c
  
  GstElement *make_video_sink(const char *videosink, const char *videosink_options) {
      /* used to build a videosink for playbin, using the user-specified string "videosink" */ 
-@@ -261,6 +322,13 @@
+@@ -261,6 +351,14 @@
  
      logger = render_logger;
      logger_debug = (logger_get_level(logger) >= LOGGER_DEBUG);
@@ -114,13 +143,14 @@ diff --git a/renderers/video_renderer.c b/renderers/video_renderer.c
 +    win32_overlay_enabled = (!rtp && strcmp(videosink, "fakesink") != 0);
 +    if (win32_overlay_enabled) {
 +        win32_window_set_debug(logger_debug);
++        win32_window_set_transform_callback(win32_apply_sink_transform);
 +        win32_window_configure(server_name, initial_fullscreen);
 +    }
 +#endif
      hls_seek_enabled = FALSE;
      hls_playing = FALSE;
      hls_seek_start = -1;
-@@ -465,6 +533,11 @@
+@@ -465,6 +563,11 @@
          }
  #endif
          renderer_type[i]->bus = gst_element_get_bus(renderer_type[i]->pipeline);	
@@ -132,11 +162,14 @@ diff --git a/renderers/video_renderer.c b/renderers/video_renderer.c
          gst_element_set_state (renderer_type[i]->pipeline, GST_STATE_READY);
          GstState state;
          GstStateChangeReturn ret = gst_element_get_state (renderer_type[i]->pipeline, &state, NULL, 100 * GST_MSECOND);
-@@ -742,6 +815,11 @@
+@@ -742,6 +845,14 @@
              gst_object_unref (renderer->textsrc);
              renderer->textsrc = NULL;
          }	
 +#ifdef _WIN32
++        G_LOCK(win32_sink);
++        gst_clear_object(&win32_active_sink);
++        G_UNLOCK(win32_sink);
 +        if (renderer->bus) {
 +            gst_bus_set_sync_handler(renderer->bus, NULL, NULL, NULL);
 +        }
@@ -144,19 +177,23 @@ diff --git a/renderers/video_renderer.c b/renderers/video_renderer.c
          gst_object_unref(renderer->bus);
          gst_object_unref(renderer->pipeline);
  #ifdef X_DISPLAY_FIX
-@@ -766,6 +844,11 @@
+@@ -766,6 +877,15 @@
              video_renderer_destroy_instance(renderer_type[i]);
          }
      }
 +#ifdef _WIN32
++    G_LOCK(win32_sink);
++    gst_clear_object(&win32_active_sink);
++    G_UNLOCK(win32_sink);
 +    if (win32_overlay_enabled) {
++        win32_window_set_transform_callback(NULL);
 +        win32_window_detach();
 +    }
 +#endif
  }
  
  static void get_stream_status_name(GstStreamStatusType type, char *name, size_t len) {
-@@ -849,7 +932,15 @@
+@@ -849,7 +969,15 @@
          }
      }
  
@@ -175,7 +212,7 @@ diff --git a/renderers/video_renderer.c b/renderers/video_renderer.c
 diff --git a/uxplay.cpp b/uxplay.cpp
 --- a/uxplay.cpp
 +++ b/uxplay.cpp
-@@ -139,6 +139,12 @@
+@@ -139,6 +139,13 @@
  static unsigned char audio_type = 0x00;
  static unsigned char previous_audio_type = 0x00;
  static bool fullscreen = false;
@@ -184,11 +221,12 @@ diff --git a/uxplay.cpp b/uxplay.cpp
 +static bool win32_ontop = false;
 +static bool win32_auto_resize = true;
 +static bool win32_auto_landscape_fs = true;
++static bool win32_landscape_fill = true;
 +#endif
  static bool render_coverart = false;
  static std::string coverart_filename = "";
  static std::string metadata_filename = "";
-@@ -226,9 +232,241 @@
+@@ -226,9 +233,243 @@
  
  /* logging */
  
@@ -246,7 +284,9 @@ diff --git a/uxplay.cpp b/uxplay.cpp
 +        "ekey:", "fairplay_decrypt", "streamconnectionid",
 +        "ecdh_secret", "srp6a", "client_epk", "client_authtag",
 +        "active connection", "open connections:", "identified as connection type",
-+        "parse remote ip", "local : ", "remote: "
++        "parse remote ip", "local : ", "remote: ",
++        "raop_buffer_handle_resends", "raop_rtp got resend request",
++        "raop_rtp resent audio packet"
 +    };
 +    for (size_t i = 0; i < sizeof(kSuppressPatterns) / sizeof(kSuppressPatterns[0]); ++i) {
 +        if (win32_ci_contains(msg, kSuppressPatterns[i])) {
@@ -430,7 +470,7 @@ diff --git a/uxplay.cpp b/uxplay.cpp
      switch (level) {
      case 0:
      case 1:
-@@ -242,10 +462,14 @@
+@@ -242,10 +483,14 @@
      default:
          break;
      }
@@ -445,7 +485,7 @@ diff --git a/uxplay.cpp b/uxplay.cpp
  }
  
  #define LOGD(...) log(LOGGER_DEBUG, __VA_ARGS__)
-@@ -940,6 +1182,12 @@
+@@ -940,6 +1185,13 @@
      printf("          default 1920x1080[@60] (or 3840x2160[@60] with -h265 option)\n");
      printf("-o        Set display \"overscanned\" mode on (not usually needed)\n");
      printf("-fs       Full-screen (only with X11, Wayland, VAAPI, D3D11/12, kms)\n");
@@ -454,11 +494,12 @@ diff --git a/uxplay.cpp b/uxplay.cpp
 +    printf("-ontop    Keep video window always on top (Windows)\n");
 +    printf("-noautoresize Disable automatic window resize on rotation (Windows)\n");
 +    printf("-noautofs Disable automatic fullscreen on landscape (Windows)\n");
++    printf("-nofill   Disable automatic landscape fullscreen fill/crop (Windows)\n");
 +#endif
      printf("-p        Use legacy ports UDP 6000:6001:7011 TCP 7000:7001:7100\n");
      printf("-p n      Use TCP and UDP ports n,n+1,n+2. range %d-%d\n", LOWEST_ALLOWED_PORT, HIGHEST_PORT);
      printf("          use \"-p n1,n2,n3\" to set each port, \"n1,n2\" for n3 = n2+1\n");
-@@ -1440,6 +1688,16 @@
+@@ -1440,6 +1692,18 @@
              exit(1);
          } else if (arg == "-fs" ) {
              fullscreen = true;
@@ -471,11 +512,13 @@ diff --git a/uxplay.cpp b/uxplay.cpp
 +            win32_auto_resize = false;
 +        } else if (arg == "-noautofs") {
 +            win32_auto_landscape_fs = false;
++        } else if (arg == "-nofill") {
++            win32_landscape_fill = false;
 +#endif
          } else if (arg == "-FPSdata") {
              show_client_FPS_data = true;
          } else if (arg == "-reset") {
-@@ -2944,11 +3202,10 @@
+@@ -2944,11 +3208,10 @@
      }
  
      
@@ -490,7 +533,7 @@ diff --git a/uxplay.cpp b/uxplay.cpp
  #endif
  
      LOGI("UxPlay %s: An Open-Source AirPlay mirroring and audio-streaming server.", VERSION);
-@@ -3046,6 +3303,7 @@
+@@ -3046,6 +3309,7 @@
          }
      }
  
@@ -498,7 +541,7 @@ diff --git a/uxplay.cpp b/uxplay.cpp
      if (videosink == "d3d11videosink"  && videosink_options.empty() && use_video) {
          if (fullscreen) {
              videosink_options.append(" fullscreen-toggle-mode=GST_D3D11_WINDOW_FULLSCREEN_TOGGLE_MODE_PROPERTY fullscreen=TRUE ");
-@@ -3062,7 +3320,8 @@
+@@ -3062,7 +3326,8 @@
              videosink_options.append(" fullscreen-on-alt-enter=TRUE ");
              LOGI("Use Alt-Enter key combination to toggle into/out of full-screen mode");
          }
@@ -508,12 +551,12 @@ diff --git a/uxplay.cpp b/uxplay.cpp
  
      if (bt709_fix && use_video) {
          video_parser.append(" ! ");
-@@ -3141,6 +3400,9 @@
+@@ -3141,6 +3406,9 @@
          LOGI("audio_disabled");
      }
      if (use_video) {
 +#ifdef _WIN32
-+        video_renderer_win32_set_options(win32_borderless, win32_ontop, win32_auto_resize, win32_auto_landscape_fs);
++        video_renderer_win32_set_options(win32_borderless, win32_ontop, win32_auto_resize, win32_auto_landscape_fs, win32_landscape_fill);
 +#endif
          video_renderer_init(render_logger, server_name.c_str(), videoflip, video_parser.c_str(), rtp_pipeline.c_str(),
                              video_decoder.c_str(), video_converter.c_str(), videosink.c_str(),

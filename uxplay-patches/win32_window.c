@@ -45,6 +45,7 @@
 #define IDM_RESET_SIZE       1009
 #define IDM_CLOSE            1010
 #define IDM_AUTO_LANDSCAPE_FS 1011
+#define IDM_LANDSCAPE_FILL   1012
 
 #define PROP_CHILD_ORIG      L"UXPLAY_CHILD_ORIG"
 #define PROP_CHILD_UNICODE   L"UXPLAY_CHILD_UNICODE"
@@ -65,17 +66,25 @@ typedef struct {
     bool startup_topmost;
     bool startup_auto_resize;
     bool startup_auto_landscape_fs;
+    bool startup_landscape_fill;
     bool configured_once;
 
     bool borderless;
     bool topmost;
     bool auto_resize;
     bool auto_landscape_fs;
+    bool landscape_fill;
     bool fullscreen;
     bool auto_fs_active;
     bool pending_resize_on_exit_fs;
     bool debug_enabled;
     int opacity_pct;
+
+    win32_transform_cb_t transform_cb;
+    bool applied_transform_valid;
+    bool applied_cover;
+    float applied_sx;
+    float applied_sy;
 
     int video_w;
     int video_h;
@@ -114,6 +123,8 @@ static BOOL CALLBACK init_cs_once(PINIT_ONCE once, PVOID param, PVOID *ctx) {
     g_state.startup_auto_resize = true;
     g_state.auto_landscape_fs = true;
     g_state.startup_auto_landscape_fs = true;
+    g_state.landscape_fill = true;
+    g_state.startup_landscape_fill = true;
     g_state.opacity_pct = 100;
     g_state.video_w = 1280;
     g_state.video_h = 720;
@@ -425,6 +436,66 @@ static void apply_borderless(HWND hwnd, bool borderless) {
     update_saved_geometry(hwnd);
 }
 
+static void apply_sink_transform(HWND hwnd) {
+    win32_transform_cb_t cb = NULL;
+    int vw = 0, vh = 0;
+    EnterCriticalSection(&g_state.cs);
+    cb = g_state.transform_cb;
+    vw = g_state.video_w;
+    vh = g_state.video_h;
+    LeaveCriticalSection(&g_state.cs);
+
+    if (!cb) {
+        return;
+    }
+
+    bool cover = false;
+    float sx = 1.0f;
+    float sy = 1.0f;
+
+    if (hwnd && IsWindow(hwnd) && g_state.fullscreen && g_state.landscape_fill &&
+        vw > vh && vw > 0 && vh > 0) {
+        RECT cr = { 0, 0, 0, 0 };
+        int dw = 0, dh = 0;
+        if (GetClientRect(hwnd, &cr)) {
+            dw = cr.right - cr.left;
+            dh = cr.bottom - cr.top;
+        }
+        if (dw <= 0 || dh <= 0) {
+            RECT mon_rc;
+            get_monitor_rects(hwnd, NULL, &mon_rc);
+            dw = mon_rc.right - mon_rc.left;
+            dh = mon_rc.bottom - mon_rc.top;
+        }
+        if (dw > 0 && dh > 0) {
+            double video_ar = (double)vw / (double)vh;
+            double disp_ar = (double)dw / (double)dh;
+            if (video_ar > disp_ar * 1.01) {
+                cover = true;
+                sx = (float)(video_ar / disp_ar);
+                sy = 1.0f;
+            }
+        }
+    }
+
+    if (g_state.applied_transform_valid &&
+        g_state.applied_cover == cover &&
+        fabsf(g_state.applied_sx - sx) < 0.0005f &&
+        fabsf(g_state.applied_sy - sy) < 0.0005f) {
+        return;
+    }
+
+    g_state.applied_transform_valid = true;
+    g_state.applied_cover = cover;
+    g_state.applied_sx = sx;
+    g_state.applied_sy = sy;
+
+    win32_log("sink_transform cover=%d sx=%.4f sy=%.4f video=%dx%d fs=%d fill=%d",
+        cover ? 1 : 0, sx, sy, vw, vh,
+        g_state.fullscreen ? 1 : 0, g_state.landscape_fill ? 1 : 0);
+    cb(cover, sx, sy);
+}
+
 static void set_fullscreen(HWND hwnd, bool enable) {
     if (!hwnd || !IsWindow(hwnd) || g_state.fullscreen == enable) {
         return;
@@ -456,6 +527,7 @@ static void set_fullscreen(HWND hwnd, bool enable) {
         SetTimer(hwnd, TIMER_HIDE_CURSOR, CURSOR_HIDE_DELAY_MS, NULL);
         win32_log("set_fullscreen enable=1 mon=(%ld,%ld,%ld,%ld)",
             mon_rc.left, mon_rc.top, mon_rc.right, mon_rc.bottom);
+        apply_sink_transform(hwnd);
     } else {
         KillTimer(hwnd, TIMER_HIDE_CURSOR);
         g_state.fullscreen = false;
@@ -492,6 +564,7 @@ static void set_fullscreen(HWND hwnd, bool enable) {
                 0, 0, 0, 0,
                 SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
         }
+        apply_sink_transform(hwnd);
     }
 }
 
@@ -597,6 +670,8 @@ static void show_context_menu(HWND hwnd, int x, int y) {
         IDM_AUTORESIZE, L"Auto-Resize on Rotation");
     AppendMenuW(menu, MF_STRING | (g_state.auto_landscape_fs ? MF_CHECKED : 0),
         IDM_AUTO_LANDSCAPE_FS, L"Auto-Fullscreen on Landscape");
+    AppendMenuW(menu, MF_STRING | (g_state.landscape_fill ? MF_CHECKED : 0),
+        IDM_LANDSCAPE_FILL, L"Fill Landscape Fullscreen (Z)");
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)opacity_menu, L"Opacity");
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING, IDM_RESET_SIZE, L"Reset Window Size (R)");
@@ -639,6 +714,10 @@ static void show_context_menu(HWND hwnd, int x, int y) {
         if (!g_state.auto_landscape_fs && g_state.fullscreen && g_state.auto_fs_active) {
             set_fullscreen(hwnd, false);
         }
+        break;
+    case IDM_LANDSCAPE_FILL:
+        g_state.landscape_fill = !g_state.landscape_fill;
+        apply_sink_transform(hwnd);
         break;
     case IDM_OPACITY_100:
         apply_opacity(hwnd, 100);
@@ -939,6 +1018,10 @@ static LRESULT CALLBACK host_wndproc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
         } else if (wParam == 'T') {
             apply_topmost(hwnd, !g_state.topmost);
             return 0;
+        } else if (wParam == 'Z') {
+            g_state.landscape_fill = !g_state.landscape_fill;
+            apply_sink_transform(hwnd);
+            return 0;
         } else if (wParam == 'R') {
             if (g_state.fullscreen) {
                 set_fullscreen(hwnd, false);
@@ -971,6 +1054,7 @@ static LRESULT CALLBACK host_wndproc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
     case WM_APP_HOOK_CHILDREN:
         hook_child_windows(hwnd);
         SetTimer(hwnd, TIMER_HOOK_CHILDREN, 200, NULL);
+        apply_sink_transform(hwnd);
         return 0;
     case WM_APP_VIDEO_SIZE: {
         int vw = (int)wParam;
@@ -987,6 +1071,7 @@ static LRESULT CALLBACK host_wndproc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
             if (fabs(new_ar - old_ar) / old_ar < 0.025) {
                 g_state.last_applied_w = vw;
                 g_state.last_applied_h = vh;
+                apply_sink_transform(hwnd);
                 return 0;
             }
         }
@@ -1002,6 +1087,7 @@ static LRESULT CALLBACK host_wndproc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
             g_state.pending_resize_on_exit_fs = true;
             g_state.last_applied_w = vw;
             g_state.last_applied_h = vh;
+            apply_sink_transform(hwnd);
             return 0;
         }
 
@@ -1016,8 +1102,10 @@ static LRESULT CALLBACK host_wndproc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
             g_state.pending_resize_on_exit_fs = true;
             g_state.last_applied_w = vw;
             g_state.last_applied_h = vh;
+            apply_sink_transform(hwnd);
         } else if (g_state.auto_resize) {
             apply_size_for_orientation(hwnd, true, false);
+            apply_sink_transform(hwnd);
         }
         return 0;
     }
@@ -1032,6 +1120,7 @@ static LRESULT CALLBACK host_wndproc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
         g_state.last_applied_w = 0;
         g_state.last_applied_h = 0;
         g_state.has_real_video_size = false;
+        g_state.applied_transform_valid = false;
         DestroyWindow(hwnd);
         if (g_state.host_hwnd == hwnd) {
             g_state.host_hwnd = NULL;
@@ -1119,6 +1208,7 @@ static HWND create_host_window_on_ui(int init_w, int init_h) {
     g_state.drag_pending = false;
     g_state.rbutton_down = false;
     g_state.cursor_hidden = false;
+    g_state.applied_transform_valid = false;
     g_state.last_orient = has_real ? ((vh > vw) ? 1 : 2) : 0;
 
     if (g_state.opacity_pct < 100) {
@@ -1172,6 +1262,7 @@ static LRESULT CALLBACK ctrl_wndproc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
         g_state.last_applied_w = 0;
         g_state.last_applied_h = 0;
         g_state.has_real_video_size = false;
+        g_state.applied_transform_valid = false;
         return 0;
     default:
         break;
@@ -1222,19 +1313,29 @@ static void ensure_ui_thread(void) {
     LeaveCriticalSection(&g_state.cs);
 }
 
-void win32_window_set_startup_options(bool borderless, bool topmost, bool auto_resize, bool auto_landscape_fs) {
+void win32_window_set_startup_options(bool borderless, bool topmost, bool auto_resize, bool auto_landscape_fs, bool landscape_fill) {
     ensure_cs_init();
     EnterCriticalSection(&g_state.cs);
     g_state.startup_borderless = borderless;
     g_state.startup_topmost = topmost;
     g_state.startup_auto_resize = auto_resize;
     g_state.startup_auto_landscape_fs = auto_landscape_fs;
+    g_state.startup_landscape_fill = landscape_fill;
     if (!g_state.configured_once) {
         g_state.borderless = borderless;
         g_state.topmost = topmost;
         g_state.auto_resize = auto_resize;
         g_state.auto_landscape_fs = auto_landscape_fs;
+        g_state.landscape_fill = landscape_fill;
     }
+    LeaveCriticalSection(&g_state.cs);
+}
+
+void win32_window_set_transform_callback(win32_transform_cb_t cb) {
+    ensure_cs_init();
+    EnterCriticalSection(&g_state.cs);
+    g_state.transform_cb = cb;
+    g_state.applied_transform_valid = false;
     LeaveCriticalSection(&g_state.cs);
 }
 
@@ -1259,6 +1360,7 @@ void win32_window_configure(const char *server_name, bool initial_fullscreen) {
         g_state.topmost = g_state.startup_topmost;
         g_state.auto_resize = g_state.startup_auto_resize;
         g_state.auto_landscape_fs = g_state.startup_auto_landscape_fs;
+        g_state.landscape_fill = g_state.startup_landscape_fill;
         g_state.fullscreen = initial_fullscreen;
         g_state.configured_once = true;
     }
