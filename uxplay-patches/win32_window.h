@@ -1,0 +1,24 @@
+#ifndef UXPLAY_WIN32_WINDOW_H
+#define UXPLAY_WIN32_WINDOW_H
+
+#ifdef _WIN32
+#include <stdbool.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+void win32_window_set_startup_options(bool borderless, bool topmost, bool auto_resize);
+void win32_window_configure(const char *server_name, bool initial_fullscreen);
+uintptr_t win32_window_acquire_hwnd(int initial_w, int initial_h);
+void win32_window_post_attach(void);
+void win32_window_notify_video_size(int width, int height);
+void win32_window_detach(void);
+
+#ifdef __cplusplus
+}
+#endif
+#endif /* _WIN32 */
+
+#endif /* UXPLAY_WIN32_WINDOW_H */
