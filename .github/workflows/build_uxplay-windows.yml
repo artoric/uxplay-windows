@@ -109,11 +109,10 @@ jobs:
             exit 1
           fi
 
-          cp uxplay-patches/win32_window.h UxPlay/renderers/win32_window.h
-          cp uxplay-patches/win32_window.c UxPlay/renderers/win32_window.c
-          PATCH_FILE="$(pwd)/uxplay-patches/win32-window.patch"
-          git -C UxPlay apply --check "$PATCH_FILE"
-          git -C UxPlay apply "$PATCH_FILE"
+          tr -d '\r' < uxplay-patches/win32_window.h > UxPlay/renderers/win32_window.h
+          tr -d '\r' < uxplay-patches/win32_window.c > UxPlay/renderers/win32_window.c
+          tr -d '\r' < uxplay-patches/win32-window.patch | git -C UxPlay apply --check -
+          tr -d '\r' < uxplay-patches/win32-window.patch | git -C UxPlay apply -
 
           cmake -S UxPlay -B UxPlay/build -G Ninja -DCMAKE_BUILD_TYPE=Release -DNO_MARCH_NATIVE=ON
           cmake --build UxPlay/build --parallel
