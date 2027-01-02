@@ -64,9 +64,9 @@ cd C:\Users\U\app\uxplay-windows
 | `R` | 重置当前方向窗口尺寸为当前屏幕工作区 82% 并居中 |
 | **拖拽窗口边缘/角落** | 自动锁定画面宽高比，不产生黑边 |
 | **鼠标滚轮** | 以当前窗口中心为基准等比缩放（每格 ±5%） |
-| **鼠标右键** | 打开窗口菜单：全屏、无边框、始终置顶、横竖屏自动调整尺寸开关、透明度（`100%` / `85%` / `70%` / `55%`）、重置尺寸、关闭窗口 |
+| **鼠标右键** | 打开窗口菜单：全屏、无边框、始终置顶、横竖屏自动调整尺寸、**横屏自动全屏**、透明度（`100%` / `85%` / `70%` / `55%`）、重置尺寸、关闭窗口 |
 
-> **横竖屏自动适配**：默认开启。手机旋转横/竖屏时窗口会自动切换到对应方向尺寸并分别记住各自大小；全屏状态下旋转不会打断全屏，退出全屏后自动套用新方向尺寸。
+> **横竖屏自动适配**：默认开启「横屏自动全屏」。手机切到横屏时自动进入全屏沉浸式，切回竖屏时自动退出全屏并恢复竖屏窗口尺寸；右键菜单可随时关闭 `Auto-Fullscreen on Landscape`（保留 82% 窗口缩放）。手动 `F11` / 双击全屏也会记忆各自逻辑，互不冲突。
 
 ---
 
@@ -82,6 +82,7 @@ cd C:\Users\U\app\uxplay-windows
 | `-borderless` | 启动时默认无边框窗口 |
 | `-ontop` | 启动时默认始终置顶 |
 | `-noautoresize` | 禁用横竖屏切换时自动调整窗口尺寸 |
+| `-noautofs` | 禁用横屏自动全屏，仅按屏幕工作区 82% 自动缩放窗口 |
 
 ### 常用 UxPlay 参数
 
@@ -112,12 +113,10 @@ cd C:\Users\U\app\uxplay-windows
 3. 解压新版本覆盖到原目录；若停过服务则执行 `Start-Service "Bonjour Service"`。
 4. 重新启动 `uxplay-windows.exe`。
 
-### 无法投屏 / 黑屏 / 找不到设备
+### 无法投屏 / 黑屏 / 旋转异常排查
 
-1. **前台调试**：先退出托盘 `uxplay-windows.exe`，在部署目录打开 PowerShell 运行：
-   ```powershell
-   .\_internal\bin\uxplay.exe -d
-   ```
-   观察连接日志与 GStreamer 报错信息。
+1. **一键调试模式**：直接双击根目录的 **`debug-uxplay.bat`** 即可。
+   - 脚本会自动停止后台托盘与残留 `uxplay.exe`、读取你的 `arguments.txt` 保持一致效果，在控制台实时输出的同时，将日志同步写入 `uxplay-windows.exe` 同目录下的 **`uxplay-debug-YYYYMMDD-HHMMSS-<6位随机盐>.log`** 文件。
+   - 日志已内置隐私脱敏：自动屏蔽/替换设备名、主机名、用户名、局域网 IP、MAC 地址与 RTSP/plist 头部信息，可直接发送该 `.log` 文件用于排障。
 2. **防火墙放行**：确保 Windows 网络类型为「专用网络（Private）」，且防火墙允许 `mDNSResponder.exe`（UDP 5353）与 `_internal\bin\uxplay.exe` 入站通信。
 3. **查看托盘日志**：`%APPDATA%\uxplay-windows\uxplay-windows.log`。

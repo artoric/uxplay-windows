@@ -21,7 +21,7 @@ diff --git a/renderers/video_renderer.h b/renderers/video_renderer.h
  bool video_renderer_eos_watch();
  void video_renderer_hls_set_volume(double volume);
 +#ifdef _WIN32
-+void video_renderer_win32_set_options(bool borderless, bool topmost, bool auto_resize);
++void video_renderer_win32_set_options(bool borderless, bool topmost, bool auto_resize, bool auto_landscape_fs);
 +#endif
  #ifdef __cplusplus
  }
@@ -41,7 +41,7 @@ diff --git a/renderers/video_renderer.c b/renderers/video_renderer.c
  
  #define SECOND_IN_NSECS 1000000000UL
  #define SECOND_IN_MICROSECS 1000000
-@@ -178,7 +183,34 @@
+@@ -178,7 +183,63 @@
      width = (unsigned short) *f_width;
      height = (unsigned short) *f_height;
      logger_log(logger, LOGGER_DEBUG, "begin video stream wxh = %dx%d; source %dx%d", width, height, width_source, height_source);
@@ -54,8 +54,30 @@ diff --git a/renderers/video_renderer.c b/renderers/video_renderer.c
 +}
 +
 +#ifdef _WIN32
-+void video_renderer_win32_set_options(bool borderless, bool topmost, bool auto_resize) {
-+    win32_window_set_startup_options(borderless, topmost, auto_resize);
++void video_renderer_win32_set_options(bool borderless, bool topmost, bool auto_resize, bool auto_landscape_fs) {
++    win32_window_set_startup_options(borderless, topmost, auto_resize, auto_landscape_fs);
++}
++
++static void on_sink_caps_notify(GObject *obj, GParamSpec *pspec, gpointer user_data) {
++    (void)pspec;
++    (void)user_data;
++    GstCaps *caps = gst_pad_get_current_caps(GST_PAD(obj));
++    if (!caps) return;
++    if (gst_caps_get_size(caps) > 0) {
++        const GstStructure *st = gst_caps_get_structure(caps, 0);
++        gint w = 0, h = 0;
++        if (gst_structure_get_int(st, "width", &w) && gst_structure_get_int(st, "height", &h) && w > 0 && h > 0) {
++            gint par_n = 1, par_d = 1;
++            if (gst_structure_get_fraction(st, "pixel-aspect-ratio", &par_n, &par_d) && par_n > 0 && par_d > 0 && par_n != par_d) {
++                w = (gint)(((long long)w * par_n + par_d / 2) / par_d);
++            }
++            if (logger) {
++                logger_log(logger, LOGGER_DEBUG, "[win32_window] sink caps: %dx%d", (int)w, (int)h);
++            }
++            win32_window_notify_video_size((int)w, (int)h);
++        }
++    }
++    gst_caps_unref(caps);
 +}
 +
 +static GstBusSyncReply win32_bus_sync_handler(GstBus *bus, GstMessage *message, gpointer user_data) {
@@ -67,6 +89,13 @@ diff --git a/renderers/video_renderer.c b/renderers/video_renderer.c
 +    uintptr_t hwnd = win32_window_acquire_hwnd((int)width, (int)height);
 +    if (hwnd != 0) {
 +        gst_video_overlay_set_window_handle(GST_VIDEO_OVERLAY(GST_MESSAGE_SRC(message)), (guintptr)hwnd);
++        GstPad *sinkpad = gst_element_get_static_pad(GST_ELEMENT(GST_MESSAGE_SRC(message)), "sink");
++        if (sinkpad) {
++            g_signal_handlers_disconnect_by_func(sinkpad, (gpointer)on_sink_caps_notify, NULL);
++            g_signal_connect(sinkpad, "notify::caps", G_CALLBACK(on_sink_caps_notify), NULL);
++            on_sink_caps_notify(G_OBJECT(sinkpad), NULL, NULL);
++            gst_object_unref(sinkpad);
++        }
 +        win32_window_post_attach();
 +        gst_message_unref(message);
 +        return GST_BUS_DROP;
@@ -77,20 +106,21 @@ diff --git a/renderers/video_renderer.c b/renderers/video_renderer.c
  
  GstElement *make_video_sink(const char *videosink, const char *videosink_options) {
      /* used to build a videosink for playbin, using the user-specified string "videosink" */ 
-@@ -258,6 +290,12 @@
-     hls_video = (uri != NULL);
-     /* videosink choices that are auto */
-     auto_videosink = (strstr(videosink, "autovideosink") || strstr(videosink, "fpsdisplaysink"));
-+#ifdef _WIN32
-+    win32_overlay_enabled = (!rtp && strcmp(videosink, "fakesink") != 0);
-+    if (win32_overlay_enabled) {
-+        win32_window_configure(server_name, initial_fullscreen);
-+    }
-+#endif
+@@ -261,6 +322,13 @@
  
      logger = render_logger;
      logger_debug = (logger_get_level(logger) >= LOGGER_DEBUG);
-@@ -465,6 +503,11 @@
++#ifdef _WIN32
++    win32_overlay_enabled = (!rtp && strcmp(videosink, "fakesink") != 0);
++    if (win32_overlay_enabled) {
++        win32_window_set_debug(logger_debug);
++        win32_window_configure(server_name, initial_fullscreen);
++    }
++#endif
+     hls_seek_enabled = FALSE;
+     hls_playing = FALSE;
+     hls_seek_start = -1;
+@@ -465,6 +533,11 @@
          }
  #endif
          renderer_type[i]->bus = gst_element_get_bus(renderer_type[i]->pipeline);	
@@ -102,7 +132,7 @@ diff --git a/renderers/video_renderer.c b/renderers/video_renderer.c
          gst_element_set_state (renderer_type[i]->pipeline, GST_STATE_READY);
          GstState state;
          GstStateChangeReturn ret = gst_element_get_state (renderer_type[i]->pipeline, &state, NULL, 100 * GST_MSECOND);
-@@ -742,6 +785,11 @@
+@@ -742,6 +815,11 @@
              gst_object_unref (renderer->textsrc);
              renderer->textsrc = NULL;
          }	
@@ -114,7 +144,7 @@ diff --git a/renderers/video_renderer.c b/renderers/video_renderer.c
          gst_object_unref(renderer->bus);
          gst_object_unref(renderer->pipeline);
  #ifdef X_DISPLAY_FIX
-@@ -766,6 +814,11 @@
+@@ -766,6 +844,11 @@
              video_renderer_destroy_instance(renderer_type[i]);
          }
      }
@@ -126,10 +156,26 @@ diff --git a/renderers/video_renderer.c b/renderers/video_renderer.c
  }
  
  static void get_stream_status_name(GstStreamStatusType type, char *name, size_t len) {
+@@ -849,7 +932,15 @@
+         }
+     }
+ 
++#ifdef _WIN32
++    if (logger_debug &&
++        GST_MESSAGE_TYPE(message) != GST_MESSAGE_ELEMENT &&
++        GST_MESSAGE_TYPE(message) != GST_MESSAGE_QOS &&
++        GST_MESSAGE_TYPE(message) != GST_MESSAGE_LATENCY &&
++        GST_MESSAGE_TYPE(message) != GST_MESSAGE_TAG) {
++#else
+     if (logger_debug) {
++#endif
+         gchar *name = NULL;
+         GstElement *element = NULL;
+         gchar type_name[8] = { 0 };
 diff --git a/uxplay.cpp b/uxplay.cpp
 --- a/uxplay.cpp
 +++ b/uxplay.cpp
-@@ -139,6 +139,11 @@
+@@ -139,6 +139,12 @@
  static unsigned char audio_type = 0x00;
  static unsigned char previous_audio_type = 0x00;
  static bool fullscreen = false;
@@ -137,11 +183,251 @@ diff --git a/uxplay.cpp b/uxplay.cpp
 +static bool win32_borderless = false;
 +static bool win32_ontop = false;
 +static bool win32_auto_resize = true;
++static bool win32_auto_landscape_fs = true;
 +#endif
  static bool render_coverart = false;
  static std::string coverart_filename = "";
  static std::string metadata_filename = "";
-@@ -940,6 +945,11 @@
+@@ -226,9 +232,223 @@
+ 
+ /* logging */
+ 
++#ifdef _WIN32
++static bool win32_ci_contains(const std::string &hay, const char *needle) {
++    size_t nlen = strlen(needle);
++    if (nlen == 0 || hay.size() < nlen) return false;
++    for (size_t i = 0; i <= hay.size() - nlen; ++i) {
++        size_t j = 0;
++        while (j < nlen && tolower((unsigned char)hay[i + j]) == tolower((unsigned char)needle[j])) {
++            ++j;
++        }
++        if (j == nlen) return true;
++    }
++    return false;
++}
++
++static bool win32_log_should_suppress(int level, const std::string &msg) {
++    if (level <= LOGGER_WARNING) return false;
++    if (win32_ci_contains(msg, "[win32_window]") ||
++        win32_ci_contains(msg, "begin video stream") ||
++        win32_ci_contains(msg, "gstreamer")) {
++        return false;
++    }
++    static const char *const kSuppressPatterns[] = {
++        "<?xml", "<plist", "<!doctype", "<dict>", "<key>",
++        "rtsp/1.0", "http/1.", "x-apple-", "user-agent", "dacp-id",
++        "active-remote", "cseq:", "content-length:", "content-type:",
++        "post /", "get /", "setup ", "announce ", "options ",
++        "record ", "teardown ", "set_parameter", "get_parameter",
++        "flush ", "feedback", "-----begin",
++        "deviceid", "device_id", "macaddress", "mac address",
++        "network mac", "hw_addr", "client_pk", "pk=",
++        "registered new client", "connection from", "client connected",
++        "client name", "client model", "client_ip", "remote_ip", "local_ip",
++        "accepted ", "accepting ", "dnssd_register", "txtrecord",
++        "bonjour", "hostname", "iphone", "ipad", "ipod",
++        "appletv", "macbook", "sps+pps header:\n",
++        "unidentified extra header", "once-per-second packet",
++        "performance info packet", "local data port",
++        "initialized server socket", "using device_id",
++        "airplay server", "server_name", "raop_rtp_mirror: unexpected",
++        "raop_rtp audio:", "raop_rtp video:", "raop_rtp type_c",
++        "raop_rtp sync:", "raop_ntp ",
++        "httpd receiving", "httpd: current connections", "httpd request received",
++        "new request, connection", "conn_request", "handling request ",
++        "raop_handler_", "audio-jack-status", "server: airtunes",
++        "sps nal size", "pps nal size", "sequence parameter set",
++        "picture parameter set", "remainder size", "remainder of sps+pps",
++        "video_info packet", "raop_rtp_mirror: sps+pps"
++    };
++    for (size_t i = 0; i < sizeof(kSuppressPatterns) / sizeof(kSuppressPatterns[0]); ++i) {
++        if (win32_ci_contains(msg, kSuppressPatterns[i])) {
++            return true;
++        }
++    }
++    return false;
++}
++
++static void win32_replace_ci_token(std::string &s, const std::string &needle, const char *repl) {
++    if (needle.empty()) return;
++    size_t nlen = needle.size();
++    size_t rlen = strlen(repl);
++    size_t pos = 0;
++    while (pos + nlen <= s.size()) {
++        bool match = true;
++        for (size_t j = 0; j < nlen; ++j) {
++            if (tolower((unsigned char)s[pos + j]) != tolower((unsigned char)needle[j])) {
++                match = false;
++                break;
++            }
++        }
++        if (match) {
++            bool left_ok = (pos == 0 || !isalnum((unsigned char)s[pos - 1]));
++            bool right_ok = (pos + nlen == s.size() || !isalnum((unsigned char)s[pos + nlen]));
++            if (left_ok && right_ok) {
++                s.replace(pos, nlen, repl);
++                pos += rlen;
++                continue;
++            }
++        }
++        ++pos;
++    }
++}
++
++static bool win32_is_hex(char c) {
++    return isxdigit((unsigned char)c) != 0;
++}
++
++static void win32_log_scrub_inplace(std::string &s) {
++    if (server_name.size() >= 2 && server_name != DEFAULT_NAME) {
++        win32_replace_ci_token(s, server_name, "<HOST>");
++    }
++    const char *comp = g_getenv("COMPUTERNAME");
++    if (comp && strlen(comp) >= 2) {
++        win32_replace_ci_token(s, comp, "<HOST>");
++    }
++    const char *uname = g_getenv("USERNAME");
++    if (uname && strlen(uname) >= 3) {
++        win32_replace_ci_token(s, uname, "<USER>");
++    }
++
++    /* Scrub Users\<name> and Users/<name> path segments */
++    for (size_t i = 0; i + 6 <= s.size(); ++i) {
++        if ((s[i] == 'U' || s[i] == 'u') &&
++            (s[i + 1] == 'S' || s[i + 1] == 's') &&
++            (s[i + 2] == 'E' || s[i + 2] == 'e') &&
++            (s[i + 3] == 'R' || s[i + 3] == 'r') &&
++            (s[i + 4] == 'S' || s[i + 4] == 's') &&
++            (s[i + 5] == '\\' || s[i + 5] == '/')) {
++            bool left_ok = (i == 0 || !isalnum((unsigned char)s[i - 1]));
++            if (left_ok) {
++                size_t start = i + 6;
++                size_t end = start;
++                while (end < s.size() && s[end] != '\\' && s[end] != '/' &&
++                       !isspace((unsigned char)s[end]) && s[end] != '"' && s[end] != '\'') {
++                    ++end;
++                }
++                if (end > start) {
++                    s.replace(start, end - start, "<USER>");
++                    i = start + 5;
++                }
++            }
++        }
++    }
++
++    /* Scrub MAC addresses: xx:xx:xx:xx:xx:xx or xx-xx-xx-xx-xx-xx */
++    for (size_t i = 0; i + 17 <= s.size(); ++i) {
++        char sep = s[i + 2];
++        if (sep != ':' && sep != '-') continue;
++        bool left_ok = (i == 0 || !win32_is_hex(s[i - 1]));
++        bool right_ok = (i + 17 == s.size() || !win32_is_hex(s[i + 17]));
++        if (!left_ok || !right_ok) continue;
++        bool ok = true;
++        for (int g = 0; g < 6; ++g) {
++            size_t p = i + (size_t)g * 3;
++            if (!win32_is_hex(s[p]) || !win32_is_hex(s[p + 1])) { ok = false; break; }
++            if (g < 5 && s[p + 2] != sep) { ok = false; break; }
++        }
++        if (ok) {
++            s.replace(i, 17, "<MAC>");
++            i += 4;
++        }
++    }
++
++    /* Scrub IPv4 addresses: 0-255.0-255.0-255.0-255 (preserves 3-part versions like 1.28.10) */
++    for (size_t i = 0; i < s.size(); ++i) {
++        if (!isdigit((unsigned char)s[i])) continue;
++        if (i > 0 && (isalnum((unsigned char)s[i - 1]) || s[i - 1] == '.')) continue;
++        size_t p = i;
++        bool ok = true;
++        for (int oct = 0; oct < 4; ++oct) {
++            int val = 0, digits = 0;
++            while (p < s.size() && isdigit((unsigned char)s[p]) && digits < 4) {
++                val = val * 10 + (s[p] - '0');
++                ++digits;
++                ++p;
++            }
++            if (digits == 0 || digits > 3 || val > 255) { ok = false; break; }
++            if (oct < 3) {
++                if (p >= s.size() || s[p] != '.') { ok = false; break; }
++                ++p;
++            }
++        }
++        if (ok && (p == s.size() || (!isalnum((unsigned char)s[p]) && s[p] != '.'))) {
++            s.replace(i, p - i, "<IP>");
++            i += 3;
++        }
++    }
++
++    /* Scrub IPv6 addresses (requires :: or >= 4 colons so HH:MM:SS timestamps are untouched) */
++    for (size_t i = 0; i < s.size(); ++i) {
++        if (!win32_is_hex(s[i]) && s[i] != ':') continue;
++        if (i > 0 && (isalnum((unsigned char)s[i - 1]) || s[i - 1] == ':')) continue;
++        size_t p = i;
++        int colons = 0;
++        bool has_double_colon = false;
++        bool has_hex = false;
++        while (p < s.size() && (win32_is_hex(s[p]) || s[p] == ':')) {
++            if (s[p] == ':') {
++                ++colons;
++                if (p + 1 < s.size() && s[p + 1] == ':') has_double_colon = true;
++            } else {
++                has_hex = true;
++            }
++            ++p;
++        }
++        if (has_hex && (has_double_colon || colons >= 4) &&
++            (p == s.size() || (!isalnum((unsigned char)s[p]) && s[p] != ':'))) {
++            s.replace(i, p - i, "<IPV6>");
++            i += 5;
++        } else if (p > i) {
++            i = p - 1;
++        }
++    }
++}
++#endif
++
+ static void log(int level, const char* format, ...) {
+     va_list vargs;
+     if (level > log_level) return;
++#ifdef _WIN32
++    char stack_buf[4096];
++    va_list vargs_copy;
++    va_start(vargs, format);
++    va_copy(vargs_copy, vargs);
++    int needed = vsnprintf(stack_buf, sizeof(stack_buf), format, vargs);
++    va_end(vargs);
++    std::string msg;
++    if (needed >= 0 && needed < (int)sizeof(stack_buf)) {
++        msg.assign(stack_buf, (size_t)needed);
++    } else if (needed >= (int)sizeof(stack_buf)) {
++        msg.resize((size_t)needed + 1);
++        vsnprintf(&msg[0], msg.size(), format, vargs_copy);
++        msg.resize((size_t)needed);
++    }
++    va_end(vargs_copy);
++    if (win32_log_should_suppress(level, msg)) return;
++    win32_log_scrub_inplace(msg);
++#endif
+     switch (level) {
+     case 0:
+     case 1:
+@@ -242,10 +462,14 @@
+     default:
+         break;
+     }
++#ifdef _WIN32
++    printf("%s\n", msg.c_str());
++#else
+     va_start(vargs, format);
+     vprintf(format, vargs);
+     printf("\n");
+     va_end(vargs);
++#endif
+ }
+ 
+ #define LOGD(...) log(LOGGER_DEBUG, __VA_ARGS__)
+@@ -940,6 +1164,12 @@
      printf("          default 1920x1080[@60] (or 3840x2160[@60] with -h265 option)\n");
      printf("-o        Set display \"overscanned\" mode on (not usually needed)\n");
      printf("-fs       Full-screen (only with X11, Wayland, VAAPI, D3D11/12, kms)\n");
@@ -149,11 +435,12 @@ diff --git a/uxplay.cpp b/uxplay.cpp
 +    printf("-borderless Start with a borderless video window (Windows)\n");
 +    printf("-ontop    Keep video window always on top (Windows)\n");
 +    printf("-noautoresize Disable automatic window resize on rotation (Windows)\n");
++    printf("-noautofs Disable automatic fullscreen on landscape (Windows)\n");
 +#endif
      printf("-p        Use legacy ports UDP 6000:6001:7011 TCP 7000:7001:7100\n");
      printf("-p n      Use TCP and UDP ports n,n+1,n+2. range %d-%d\n", LOWEST_ALLOWED_PORT, HIGHEST_PORT);
      printf("          use \"-p n1,n2,n3\" to set each port, \"n1,n2\" for n3 = n2+1\n");
-@@ -1440,6 +1450,14 @@
+@@ -1440,6 +1670,16 @@
              exit(1);
          } else if (arg == "-fs" ) {
              fullscreen = true;
@@ -164,11 +451,28 @@ diff --git a/uxplay.cpp b/uxplay.cpp
 +            win32_ontop = true;
 +        } else if (arg == "-noautoresize") {
 +            win32_auto_resize = false;
++        } else if (arg == "-noautofs") {
++            win32_auto_landscape_fs = false;
 +#endif
          } else if (arg == "-FPSdata") {
              show_client_FPS_data = true;
          } else if (arg == "-reset") {
-@@ -3046,6 +3064,7 @@
+@@ -2944,11 +3184,10 @@
+     }
+ 
+     
+-#ifdef _WIN32    /*  use utf-8 terminal output; don't buffer stdout in WIN32 when debug_log = false */
++#ifdef _WIN32    /*  use utf-8 terminal output; never buffer stdout/stderr in WIN32 */
+     SetConsoleOutputCP(CP_UTF8);
+-    if (!debug_log) {
+-        setbuf(stdout, NULL);
+-    }
++    setbuf(stdout, NULL);
++    setbuf(stderr, NULL);
+ #endif
+ 
+     LOGI("UxPlay %s: An Open-Source AirPlay mirroring and audio-streaming server.", VERSION);
+@@ -3046,6 +3285,7 @@
          }
      }
  
@@ -176,7 +480,7 @@ diff --git a/uxplay.cpp b/uxplay.cpp
      if (videosink == "d3d11videosink"  && videosink_options.empty() && use_video) {
          if (fullscreen) {
              videosink_options.append(" fullscreen-toggle-mode=GST_D3D11_WINDOW_FULLSCREEN_TOGGLE_MODE_PROPERTY fullscreen=TRUE ");
-@@ -3062,7 +3081,8 @@
+@@ -3062,7 +3302,8 @@
              videosink_options.append(" fullscreen-on-alt-enter=TRUE ");
              LOGI("Use Alt-Enter key combination to toggle into/out of full-screen mode");
          }
@@ -186,12 +490,12 @@ diff --git a/uxplay.cpp b/uxplay.cpp
  
      if (bt709_fix && use_video) {
          video_parser.append(" ! ");
-@@ -3141,6 +3161,9 @@
+@@ -3141,6 +3382,9 @@
          LOGI("audio_disabled");
      }
      if (use_video) {
 +#ifdef _WIN32
-+        video_renderer_win32_set_options(win32_borderless, win32_ontop, win32_auto_resize);
++        video_renderer_win32_set_options(win32_borderless, win32_ontop, win32_auto_resize, win32_auto_landscape_fs);
 +#endif
          video_renderer_init(render_logger, server_name.c_str(), videoflip, video_parser.c_str(), rtp_pipeline.c_str(),
                              video_decoder.c_str(), video_converter.c_str(), videosink.c_str(),

@@ -279,6 +279,11 @@ jobs:
           Copy-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE "icon.ico") -Destination $internalDir -Force
           Copy-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE "LICENSE.md") -Destination $distDir -Force
           Copy-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE "README-PORTABLE.md") -Destination (Join-Path $distDir "README.md") -Force
+          $debugBatSrc = Join-Path $env:GITHUB_WORKSPACE "debug-uxplay.bat"
+          $debugBatDst = Join-Path $distDir "debug-uxplay.bat"
+          $debugBatText = (Get-Content -LiteralPath $debugBatSrc -Raw) -replace "`r?`n", "`r`n"
+          Set-Content -LiteralPath $debugBatDst -Value $debugBatText -Encoding ascii -NoNewline
+          Copy-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE "debug-uxplay.ps1") -Destination (Join-Path $internalDir "debug-uxplay.ps1") -Force
           Copy-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE "bonjour-sdk\Bin\x64\mDNSResponder.exe") -Destination (Join-Path $distDir "mDNSResponder.exe") -Force
           Copy-Item -LiteralPath (Join-Path $env:GITHUB_WORKSPACE "install-bonjour.ps1") -Destination (Join-Path $distDir "install-bonjour.ps1") -Force
 
@@ -286,9 +291,11 @@ jobs:
           $mdnsExe = Join-Path $distDir "mDNSResponder.exe"
           $installScript = Join-Path $distDir "install-bonjour.ps1"
           $readmeFile = Join-Path $distDir "README.md"
+          $debugBatFile = Join-Path $distDir "debug-uxplay.bat"
+          $debugPs1File = Join-Path $internalDir "debug-uxplay.ps1"
           $uxplayExe = Join-Path $internalDir "bin\uxplay.exe"
           $dnssdDll = Join-Path $internalDir "bin\dnssd.dll"
-          foreach ($f in @($trayExe, $mdnsExe, $installScript, $readmeFile, $uxplayExe, $dnssdDll)) {
+          foreach ($f in @($trayExe, $mdnsExe, $installScript, $readmeFile, $debugBatFile, $debugPs1File, $uxplayExe, $dnssdDll)) {
             if (-not (Test-Path -LiteralPath $f)) {
               throw "Missing expected output in ${distDir}: $f"
             }

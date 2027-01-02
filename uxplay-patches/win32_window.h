@@ -9,7 +9,8 @@
 extern "C" {
 #endif
 
-void win32_window_set_startup_options(bool borderless, bool topmost, bool auto_resize);
+void win32_window_set_startup_options(bool borderless, bool topmost, bool auto_resize, bool auto_landscape_fs);
+void win32_window_set_debug(bool enabled);
 void win32_window_configure(const char *server_name, bool initial_fullscreen);
 uintptr_t win32_window_acquire_hwnd(int initial_w, int initial_h);
 void win32_window_post_attach(void);
