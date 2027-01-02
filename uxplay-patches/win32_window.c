@@ -661,20 +661,20 @@ static void show_context_menu(HWND hwnd, int x, int y) {
         IDM_OPACITY_55, L"55%");
 
     AppendMenuW(menu, MF_STRING | (g_state.fullscreen ? MF_CHECKED : 0),
-        IDM_FULLSCREEN, L"Fullscreen (F11 / Alt+Enter)");
+        IDM_FULLSCREEN, L"Fullscreen (Alt+Enter)");
     AppendMenuW(menu, MF_STRING | (g_state.borderless ? MF_CHECKED : 0),
-        IDM_BORDERLESS, L"Borderless Window (B)");
+        IDM_BORDERLESS, L"Borderless Window");
     AppendMenuW(menu, MF_STRING | (g_state.topmost ? MF_CHECKED : 0),
-        IDM_TOPMOST, L"Always on Top (T)");
+        IDM_TOPMOST, L"Always on Top");
     AppendMenuW(menu, MF_STRING | (g_state.auto_resize ? MF_CHECKED : 0),
         IDM_AUTORESIZE, L"Auto-Resize on Rotation");
     AppendMenuW(menu, MF_STRING | (g_state.auto_landscape_fs ? MF_CHECKED : 0),
         IDM_AUTO_LANDSCAPE_FS, L"Auto-Fullscreen on Landscape");
     AppendMenuW(menu, MF_STRING | (g_state.landscape_fill ? MF_CHECKED : 0),
-        IDM_LANDSCAPE_FILL, L"Fill Landscape Fullscreen (Z)");
+        IDM_LANDSCAPE_FILL, L"Fill Landscape Fullscreen");
     AppendMenuW(menu, MF_POPUP, (UINT_PTR)opacity_menu, L"Opacity");
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
-    AppendMenuW(menu, MF_STRING, IDM_RESET_SIZE, L"Reset Window Size (R)");
+    AppendMenuW(menu, MF_STRING, IDM_RESET_SIZE, L"Reset Window Size");
     AppendMenuW(menu, MF_SEPARATOR, 0, NULL);
     AppendMenuW(menu, MF_STRING, IDM_CLOSE, L"Close Window");
 
@@ -1006,37 +1006,8 @@ static LRESULT CALLBACK host_wndproc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
         }
         break;
     case WM_KEYDOWN:
-        if (wParam == VK_F11) {
-            set_fullscreen(hwnd, !g_state.fullscreen);
-            return 0;
-        } else if (wParam == VK_ESCAPE && g_state.fullscreen) {
+        if (wParam == VK_ESCAPE && g_state.fullscreen) {
             set_fullscreen(hwnd, false);
-            return 0;
-        } else if (wParam == 'B') {
-            apply_borderless(hwnd, !g_state.borderless);
-            return 0;
-        } else if (wParam == 'T') {
-            apply_topmost(hwnd, !g_state.topmost);
-            return 0;
-        } else if (wParam == 'Z') {
-            g_state.landscape_fill = !g_state.landscape_fill;
-            apply_sink_transform(hwnd);
-            return 0;
-        } else if (wParam == 'R') {
-            if (g_state.fullscreen) {
-                set_fullscreen(hwnd, false);
-            }
-            int vw, vh;
-            EnterCriticalSection(&g_state.cs);
-            vw = g_state.video_w;
-            vh = g_state.video_h;
-            LeaveCriticalSection(&g_state.cs);
-            if (vh > vw) {
-                g_state.saved_portrait_h = 0;
-            } else {
-                g_state.saved_landscape_w = 0;
-            }
-            apply_size_for_orientation(hwnd, false, true);
             return 0;
         }
         break;
