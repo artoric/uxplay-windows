@@ -209,6 +209,75 @@ if ($ManualStart) {
     Write-Host "[INFO] '$ServiceName' StartupType is Automatic (pass -ManualStart to set Manual)."
 }
 
+# 6b. Minimal non-admin Start/Stop permission (RP/WP only; no DC/SD/WD/WO)
+$nonAdminStartStatus = "Skipped"
+function Grant-BonjourNonAdminStartPermission {
+    $targetSids = [System.Collections.Generic.List[string]]::new()
+    $currentSid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    if ($currentSid) {
+        [void]$targetSids.Add($currentSid)
+    }
+
+    try {
+        $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction SilentlyContinue
+        $interactiveUser = if ($cs -and $cs.UserName) { [string]$cs.UserName } else { "" }
+        if ($interactiveUser) {
+            $intSid = ([System.Security.Principal.NTAccount]$interactiveUser).Translate([System.Security.Principal.SecurityIdentifier]).Value
+            if ($intSid -and $intSid.StartsWith("S-1-5-21-") -and -not $targetSids.Contains($intSid)) {
+                [void]$targetSids.Add($intSid)
+            }
+        }
+    } catch {
+        # Best-effort only; current user SID is always granted.
+    }
+
+    if ($targetSids.Count -eq 0) {
+        Write-Warning "[WARNING] Could not determine user SID for non-admin Bonjour start permission."
+        return $false
+    }
+
+    $sdLines = @(& sc.exe sdshow $ServiceName 2>&1)
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning "[WARNING] sc.exe sdshow failed for '$ServiceName': $($sdLines -join ' ')"
+        return $false
+    }
+
+    $sddl = ($sdLines | ForEach-Object { ([string]$_).Trim() } | Where-Object { $_ -and $_.StartsWith("D:") } | Select-Object -First 1)
+    if (-not $sddl) {
+        Write-Warning "[WARNING] Unexpected SDDL output from sc.exe sdshow for '$ServiceName'."
+        return $false
+    }
+
+    if ($sddl -notmatch '^(?<dacl>D:.*?)(?<sacl>S:[A-Z]*\(.*)?$') {
+        Write-Warning "[WARNING] Could not parse SDDL for '$ServiceName': $sddl"
+        return $false
+    }
+
+    $dacl = $Matches["dacl"]
+    $sacl = if ($Matches["sacl"]) { $Matches["sacl"] } else { "" }
+
+    foreach ($sid in $targetSids) {
+        $dacl = [regex]::Replace($dacl, '\([^()]*;' + [regex]::Escape($sid) + '\)', '')
+        $dacl += "(A;;CCLCSWRPWPLOCRRC;;;$sid)"
+    }
+
+    $newSddl = $dacl + $sacl
+    $sdOut = @(& sc.exe sdset $ServiceName $newSddl 2>&1)
+    if ($LASTEXITCODE -ne 0) {
+        Write-Warning "[WARNING] sc.exe sdset failed for '$ServiceName': $($sdOut -join ' ')"
+        return $false
+    }
+
+    Write-Host "[OK] Granted non-admin Start/Stop (RP/WP) permission on '$ServiceName' to current user."
+    return $true
+}
+
+if (Grant-BonjourNonAdminStartPermission) {
+    $nonAdminStartStatus = "Enabled (current user RP/WP only)"
+} else {
+    $nonAdminStartStatus = "Not granted (see warning above)"
+}
+
 # 7. HKCU Run (uxplay-windows) audit & auto-repair
 $runKeyPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run"
 if (Test-Path -LiteralPath $runKeyPath) {
@@ -267,5 +336,6 @@ Write-Host ""
 Write-Host "=== Final Bonjour Service Status ==="
 Write-Host "Status          : $($finalSvc.Status)"
 Write-Host "StartType       : $($finalSvc.StartType)"
+Write-Host "NonAdminStart   : $nonAdminStartStatus"
 Write-Host "Registry        : $finalImg"
 Write-Host "SCM             : $scLine"

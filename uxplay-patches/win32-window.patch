@@ -181,16 +181,11 @@ diff --git a/renderers/video_renderer.c b/renderers/video_renderer.c
  
  #define SECOND_IN_NSECS 1000000000UL
  #define SECOND_IN_MICROSECS 1000000
-@@ -178,7 +189,122 @@
+@@ -178,7 +189,117 @@
      width = (unsigned short) *f_width;
      height = (unsigned short) *f_height;
      logger_log(logger, LOGGER_DEBUG, "begin video stream wxh = %dx%d; source %dx%d", width, height, width_source, height_source);
 -}
-+#ifdef _WIN32
-+    if (win32_overlay_enabled) {
-+        win32_window_notify_video_size((int)width, (int)height);
-+    }
-+#endif
 +}
 +
 +#ifdef _WIN32
@@ -305,7 +300,7 @@ diff --git a/renderers/video_renderer.c b/renderers/video_renderer.c
  
  GstElement *make_video_sink(const char *videosink, const char *videosink_options) {
      /* used to build a videosink for playbin, using the user-specified string "videosink" */ 
-@@ -261,6 +387,15 @@
+@@ -261,6 +382,15 @@
  
      logger = render_logger;
      logger_debug = (logger_get_level(logger) >= LOGGER_DEBUG);
@@ -321,7 +316,7 @@ diff --git a/renderers/video_renderer.c b/renderers/video_renderer.c
      hls_seek_enabled = FALSE;
      hls_playing = FALSE;
      hls_seek_start = -1;
-@@ -465,6 +600,11 @@
+@@ -465,6 +595,11 @@
          }
  #endif
          renderer_type[i]->bus = gst_element_get_bus(renderer_type[i]->pipeline);	
@@ -333,7 +328,7 @@ diff --git a/renderers/video_renderer.c b/renderers/video_renderer.c
          gst_element_set_state (renderer_type[i]->pipeline, GST_STATE_READY);
          GstState state;
          GstStateChangeReturn ret = gst_element_get_state (renderer_type[i]->pipeline, &state, NULL, 100 * GST_MSECOND);
-@@ -742,6 +882,14 @@
+@@ -742,6 +877,14 @@
              gst_object_unref (renderer->textsrc);
              renderer->textsrc = NULL;
          }	
@@ -348,7 +343,7 @@ diff --git a/renderers/video_renderer.c b/renderers/video_renderer.c
          gst_object_unref(renderer->bus);
          gst_object_unref(renderer->pipeline);
  #ifdef X_DISPLAY_FIX
-@@ -766,6 +914,16 @@
+@@ -766,6 +909,16 @@
              video_renderer_destroy_instance(renderer_type[i]);
          }
      }
@@ -365,7 +360,7 @@ diff --git a/renderers/video_renderer.c b/renderers/video_renderer.c
  }
  
  static void get_stream_status_name(GstStreamStatusType type, char *name, size_t len) {
-@@ -849,7 +1007,15 @@
+@@ -849,7 +1002,15 @@
          }
      }
  
@@ -381,7 +376,7 @@ diff --git a/renderers/video_renderer.c b/renderers/video_renderer.c
          gchar *name = NULL;
          GstElement *element = NULL;
          gchar type_name[8] = { 0 };
-@@ -1184,8 +1350,17 @@
+@@ -1184,8 +1345,17 @@
  void video_renderer_hls_set_volume(double volume) {
 +#ifdef _WIN32
 +    volume = (volume > 10.0) ? 10.0 : volume;

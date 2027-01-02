@@ -30,8 +30,12 @@
 
 #define TIMER_HIDE_CURSOR    1
 #define TIMER_HOOK_CHILDREN  2
+#define TIMER_HIDE_OSD       3
+#define TIMER_HIDE_MASK      4
 
 #define CURSOR_HIDE_DELAY_MS 2500
+#define OSD_HIDE_DELAY_MS    1500
+#define MASK_HIDE_DELAY_MS   150
 #define MIN_SHORT_SIDE_PX    240
 
 #define IDM_FULLSCREEN       1001
@@ -68,6 +72,10 @@ typedef struct {
     DWORD ui_thread_id;
     HWND ctrl_hwnd;
     HWND host_hwnd;
+    HWND osd_hwnd;
+    bool osd_visible;
+    HWND mask_hwnd;
+    bool mask_visible;
 
     bool startup_borderless;
     bool startup_topmost;
@@ -685,6 +693,459 @@ static void update_window_title(HWND hwnd) {
     SetWindowTextW(hwnd, title);
 }
 
+static int scale_px(HWND hwnd, int px_at_96) {
+    UINT dpi = get_window_dpi(hwnd);
+    int v = (int)(((long long)px_at_96 * (long long)dpi + 48) / 96);
+    return (v < 1) ? 1 : v;
+}
+
+static float clamp_float(float v, float lo, float hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+static float rounded_rect_coverage(float px, float py, float x0, float y0, float x1, float y1, float r) {
+    float cx = 0.5f * (x0 + x1);
+    float cy = 0.5f * (y0 + y1);
+    float hw = 0.5f * (x1 - x0);
+    float hh = 0.5f * (y1 - y0);
+    if (r > hw) r = hw;
+    if (r > hh) r = hh;
+    float dx = fabsf(px - cx) - (hw - r);
+    float dy = fabsf(py - cy) - (hh - r);
+    float ox = (dx > 0.0f) ? dx : 0.0f;
+    float oy = (dy > 0.0f) ? dy : 0.0f;
+    float out_dist = sqrtf(ox * ox + oy * oy);
+    float in_dist = (dx > dy) ? dx : dy;
+    if (in_dist > 0.0f) in_dist = 0.0f;
+    float dist = out_dist + in_dist - r;
+    return clamp_float(0.5f - dist, 0.0f, 1.0f);
+}
+
+static void blend_pixel_premul(uint32_t *dst, uint8_t r, uint8_t g, uint8_t b, float alpha_f) {
+    if (alpha_f <= 0.0f) return;
+    if (alpha_f > 1.0f) alpha_f = 1.0f;
+
+    uint32_t dp = *dst;
+    float da = (float)((dp >> 24) & 0xFF) / 255.0f;
+    float dr = (float)((dp >> 16) & 0xFF) / 255.0f;
+    float dg = (float)((dp >> 8) & 0xFF) / 255.0f;
+    float db = (float)(dp & 0xFF) / 255.0f;
+
+    float sr = ((float)r / 255.0f) * alpha_f;
+    float sg = ((float)g / 255.0f) * alpha_f;
+    float sb = ((float)b / 255.0f) * alpha_f;
+    float inv = 1.0f - alpha_f;
+
+    float oa = alpha_f + da * inv;
+    float or_ = sr + dr * inv;
+    float og = sg + dg * inv;
+    float ob = sb + db * inv;
+
+    uint32_t ia = (uint32_t)lroundf(clamp_float(oa, 0.0f, 1.0f) * 255.0f);
+    uint32_t ir = (uint32_t)lroundf(clamp_float(or_, 0.0f, 1.0f) * 255.0f);
+    uint32_t ig = (uint32_t)lroundf(clamp_float(og, 0.0f, 1.0f) * 255.0f);
+    uint32_t ib = (uint32_t)lroundf(clamp_float(ob, 0.0f, 1.0f) * 255.0f);
+    *dst = (ia << 24) | (ir << 16) | (ig << 8) | ib;
+}
+
+static LRESULT CALLBACK osd_wndproc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
+    switch (uMsg) {
+    case WM_NCHITTEST:
+        return HTTRANSPARENT;
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE;
+    case WM_ERASEBKGND:
+        return 1;
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd, uMsg, wParam, lParam);
+}
+
+static LRESULT CALLBACK mask_wndproc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
+    switch (uMsg) {
+    case WM_NCHITTEST:
+        return HTTRANSPARENT;
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE;
+    default:
+        break;
+    }
+    return DefWindowProcW(hwnd, uMsg, wParam, lParam);
+}
+
+static HWND ensure_osd_window(HWND host) {
+    if (g_state.osd_hwnd && IsWindow(g_state.osd_hwnd)) {
+        return g_state.osd_hwnd;
+    }
+    if (!host || !IsWindow(host)) {
+        return NULL;
+    }
+    HINSTANCE hinst = GetModuleHandleW(NULL);
+    WNDCLASSEXW wc;
+    ZeroMemory(&wc, sizeof(wc));
+    if (!GetClassInfoExW(hinst, L"UxPlayVolumeOsd", &wc)) {
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = osd_wndproc;
+        wc.hInstance = hinst;
+        wc.lpszClassName = L"UxPlayVolumeOsd";
+        RegisterClassExW(&wc);
+    }
+    g_state.osd_hwnd = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+        L"UxPlayVolumeOsd",
+        L"",
+        WS_POPUP,
+        0, 0, 1, 1,
+        host, NULL, hinst, NULL);
+    return g_state.osd_hwnd;
+}
+
+static HWND ensure_mask_window(HWND host) {
+    if (g_state.mask_hwnd && IsWindow(g_state.mask_hwnd)) {
+        return g_state.mask_hwnd;
+    }
+    if (!host || !IsWindow(host)) {
+        return NULL;
+    }
+    HINSTANCE hinst = GetModuleHandleW(NULL);
+    WNDCLASSEXW wc;
+    ZeroMemory(&wc, sizeof(wc));
+    if (!GetClassInfoExW(hinst, L"UxPlayBlackMask", &wc)) {
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = mask_wndproc;
+        wc.hInstance = hinst;
+        wc.hbrBackground = (HBRUSH)GetStockObject(BLACK_BRUSH);
+        wc.lpszClassName = L"UxPlayBlackMask";
+        RegisterClassExW(&wc);
+    }
+    g_state.mask_hwnd = CreateWindowExW(
+        WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+        L"UxPlayBlackMask",
+        L"",
+        WS_POPUP,
+        0, 0, 1, 1,
+        host, NULL, hinst, NULL);
+    return g_state.mask_hwnd;
+}
+
+static void hide_volume_osd(HWND host) {
+    if (host && IsWindow(host)) {
+        KillTimer(host, TIMER_HIDE_OSD);
+    }
+    if (g_state.osd_hwnd && IsWindow(g_state.osd_hwnd)) {
+        ShowWindow(g_state.osd_hwnd, SW_HIDE);
+    }
+    g_state.osd_visible = false;
+}
+
+static void destroy_overlay_windows(HWND host) {
+    if (host && IsWindow(host)) {
+        KillTimer(host, TIMER_HIDE_OSD);
+        KillTimer(host, TIMER_HIDE_MASK);
+    }
+    if (g_state.osd_hwnd && IsWindow(g_state.osd_hwnd)) {
+        DestroyWindow(g_state.osd_hwnd);
+    }
+    g_state.osd_hwnd = NULL;
+    g_state.osd_visible = false;
+
+    if (g_state.mask_hwnd && IsWindow(g_state.mask_hwnd)) {
+        DestroyWindow(g_state.mask_hwnd);
+    }
+    g_state.mask_hwnd = NULL;
+    g_state.mask_visible = false;
+}
+
+static void compute_osd_position(HWND host, int osd_w, int osd_h, POINT *out_pt) {
+    RECT cr = { 0, 0, 0, 0 };
+    GetClientRect(host, &cr);
+    int cw = cr.right - cr.left;
+    int margin = scale_px(host, 24);
+    POINT pt = { 0, 0 };
+    if (cw >= osd_w + margin * 2) {
+        pt.x = cr.right - margin - osd_w;
+    } else {
+        pt.x = (cw - osd_w) / 2;
+    }
+    pt.y = margin;
+    ClientToScreen(host, &pt);
+    RECT work;
+    get_monitor_rects(host, &work, NULL);
+    pt.x = clamp_int((int)pt.x, work.left, work.right - osd_w);
+    pt.y = clamp_int((int)pt.y, work.top, work.bottom - osd_h);
+    *out_pt = pt;
+}
+
+static void reposition_volume_osd(HWND host) {
+    if (!g_state.osd_visible || !g_state.osd_hwnd || !IsWindow(g_state.osd_hwnd)) {
+        return;
+    }
+    RECT rc = { 0, 0, 0, 0 };
+    if (!GetWindowRect(g_state.osd_hwnd, &rc)) {
+        return;
+    }
+    int osd_w = rc.right - rc.left;
+    int osd_h = rc.bottom - rc.top;
+    POINT pt;
+    compute_osd_position(host, osd_w, osd_h, &pt);
+    SetWindowPos(
+        g_state.osd_hwnd,
+        g_state.topmost ? HWND_TOPMOST : HWND_TOP,
+        pt.x, pt.y, 0, 0,
+        SWP_NOSIZE | SWP_NOACTIVATE);
+}
+
+static void show_volume_osd(HWND host) {
+    if (!host || !IsWindow(host) || !IsWindowVisible(host) || IsIconic(host)) {
+        return;
+    }
+    HWND osd = ensure_osd_window(host);
+    if (!osd) {
+        return;
+    }
+
+    int pct = 50;
+    bool muted = false;
+    EnterCriticalSection(&g_state.cs);
+    pct = g_state.volume_pct;
+    muted = g_state.volume_muted;
+    LeaveCriticalSection(&g_state.cs);
+
+    bool is_muted = (muted || pct == 0);
+    int w = scale_px(host, 224);
+    int h = scale_px(host, 62);
+    float radius = (float)scale_px(host, 12);
+    int pad_x = scale_px(host, 16);
+    int bar_h = scale_px(host, 8);
+    int bar_bottom_pad = scale_px(host, 14);
+    float bar_x0 = (float)pad_x;
+    float bar_x1 = (float)(w - pad_x);
+    float bar_y1 = (float)(h - bar_bottom_pad);
+    float bar_y0 = bar_y1 - (float)bar_h;
+    float bar_r = 0.5f * (float)bar_h;
+    float mid_x = 0.5f * (bar_x0 + bar_x1);
+
+    HDC screen_dc = GetDC(NULL);
+    if (!screen_dc) {
+        return;
+    }
+    HDC mem_dc = CreateCompatibleDC(screen_dc);
+    HDC txt_dc = CreateCompatibleDC(screen_dc);
+    if (!mem_dc || !txt_dc) {
+        if (mem_dc) DeleteDC(mem_dc);
+        if (txt_dc) DeleteDC(txt_dc);
+        ReleaseDC(NULL, screen_dc);
+        return;
+    }
+
+    BITMAPINFO bmi;
+    ZeroMemory(&bmi, sizeof(bmi));
+    bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+    bmi.bmiHeader.biWidth = w;
+    bmi.bmiHeader.biHeight = -h;
+    bmi.bmiHeader.biPlanes = 1;
+    bmi.bmiHeader.biBitCount = 32;
+    bmi.bmiHeader.biCompression = BI_RGB;
+
+    void *dst_bits = NULL;
+    HBITMAP dst_bmp = CreateDIBSection(screen_dc, &bmi, DIB_RGB_COLORS, &dst_bits, NULL, 0);
+
+    int txt_h = scale_px(host, 28);
+    int txt_y = scale_px(host, 9);
+    BITMAPINFO tbmi = bmi;
+    tbmi.bmiHeader.biHeight = -txt_h;
+    void *txt_bits = NULL;
+    HBITMAP txt_bmp = CreateDIBSection(screen_dc, &tbmi, DIB_RGB_COLORS, &txt_bits, NULL, 0);
+
+    if (dst_bmp && dst_bits && txt_bmp && txt_bits) {
+        HGDIOBJ old_dst = SelectObject(mem_dc, dst_bmp);
+        HGDIOBJ old_txt = SelectObject(txt_dc, txt_bmp);
+        uint32_t *px = (uint32_t *)dst_bits;
+        ZeroMemory(px, (size_t)w * (size_t)h * sizeof(uint32_t));
+        ZeroMemory(txt_bits, (size_t)w * (size_t)txt_h * sizeof(uint32_t));
+
+        float fill_norm = is_muted ? 0.0f : clamp_float((float)pct / 200.0f, 0.0f, 1.0f);
+        float fill_x1 = bar_x0 + (bar_x1 - bar_x0) * fill_norm;
+        float tick_hw = 0.5f * (float)scale_px(host, 1);
+        if (tick_hw < 0.75f) tick_hw = 0.75f;
+
+        for (int y = 0; y < h; ++y) {
+            float fy = (float)y + 0.5f;
+            for (int x = 0; x < w; ++x) {
+                float fx = (float)x + 0.5f;
+                uint32_t *p = &px[y * w + x];
+
+                /* Rounded dark translucent capsule */
+                float bg_cov = rounded_rect_coverage(fx, fy, 0.5f, 0.5f, (float)w - 0.5f, (float)h - 0.5f, radius);
+                if (bg_cov <= 0.0f) {
+                    continue;
+                }
+                blend_pixel_premul(p, 18, 18, 22, bg_cov * (210.0f / 255.0f));
+
+                /* Subtle 1px light border */
+                float in_cov = rounded_rect_coverage(fx, fy, 1.5f, 1.5f, (float)w - 1.5f, (float)h - 1.5f, radius - 1.0f);
+                float border_cov = bg_cov - in_cov;
+                if (border_cov > 0.0f) {
+                    blend_pixel_premul(p, 255, 255, 255, border_cov * (38.0f / 255.0f));
+                }
+
+                /* Track background */
+                float tr_cov = rounded_rect_coverage(fx, fy, bar_x0, bar_y0, bar_x1, bar_y1, bar_r);
+                if (tr_cov > 0.0f) {
+                    blend_pixel_premul(p, 255, 255, 255, tr_cov * (42.0f / 255.0f));
+
+                    /* Active fill (sky-blue 0..100%, warm amber 100..200%) */
+                    if (!is_muted && fx <= fill_x1 + 1.0f) {
+                        float fl_cov = rounded_rect_coverage(fx, fy, bar_x0, bar_y0, fill_x1, bar_y1, bar_r) * tr_cov;
+                        if (fl_cov > 0.0f) {
+                            if (fx <= mid_x) {
+                                blend_pixel_premul(p, 0x38, 0xBD, 0xF8, fl_cov);
+                            } else {
+                                blend_pixel_premul(p, 0xF5, 0x9E, 0x0B, fl_cov);
+                            }
+                        }
+                    }
+                }
+
+                /* Midpoint 100% unity tick mark */
+                if (fy >= bar_y0 - 2.0f && fy <= bar_y1 + 2.0f &&
+                    fabsf(fx - mid_x) <= tick_hw) {
+                    blend_pixel_premul(p, 255, 255, 255, 0.55f);
+                }
+            }
+        }
+
+        /* Draw grayscale anti-aliased text into scratch DIB, then alpha-composite onto destination */
+        int font_h = -scale_px(host, 15);
+        HFONT font = CreateFontW(
+            font_h, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE,
+            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
+            ANTIALIASED_QUALITY, DEFAULT_PITCH | FF_SWISS, L"Segoe UI");
+        HGDIOBJ old_font = font ? SelectObject(txt_dc, font) : NULL;
+
+        wchar_t label[64];
+        uint8_t txt_r = 0xFF, txt_g = 0xFF, txt_b = 0xFF;
+        if (is_muted) {
+            wcscpy(label, L"Muted");
+            txt_r = 0xF8; txt_g = 0x71; txt_b = 0x71;
+        } else {
+            swprintf(label, sizeof(label) / sizeof(label[0]), L"Volume %d%%", pct);
+            if (pct > 100) {
+                txt_r = 0xFB; txt_g = 0xBF; txt_b = 0x24;
+            }
+        }
+
+        SetBkMode(txt_dc, TRANSPARENT);
+        SetTextColor(txt_dc, RGB(255, 255, 255));
+        RECT tr = { pad_x, 0, w - pad_x, txt_h };
+        DrawTextW(txt_dc, label, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_NOPREFIX);
+        GdiFlush();
+
+        const uint32_t *tpx = (const uint32_t *)txt_bits;
+        for (int ty = 0; ty < txt_h; ++ty) {
+            int dy = txt_y + ty;
+            if (dy < 0 || dy >= h) continue;
+            for (int x = 0; x < w; ++x) {
+                uint8_t cov = (uint8_t)((tpx[ty * w + x] >> 8) & 0xFF);
+                if (cov > 0) {
+                    blend_pixel_premul(&px[dy * w + x], txt_r, txt_g, txt_b, (float)cov / 255.0f);
+                }
+            }
+        }
+
+        if (old_font) SelectObject(txt_dc, old_font);
+        if (font) DeleteObject(font);
+
+        POINT dst_pt;
+        compute_osd_position(host, w, h, &dst_pt);
+        SIZE sz = { w, h };
+        POINT src_pt = { 0, 0 };
+        BLENDFUNCTION blend;
+        blend.BlendOp = AC_SRC_OVER;
+        blend.BlendFlags = 0;
+        blend.SourceConstantAlpha = 255;
+        blend.AlphaFormat = AC_SRC_ALPHA;
+
+        UpdateLayeredWindow(osd, screen_dc, &dst_pt, &sz, mem_dc, &src_pt, 0, &blend, ULW_ALPHA);
+        ShowWindow(osd, SW_SHOWNOACTIVATE);
+        SetWindowPos(
+            osd,
+            g_state.topmost ? HWND_TOPMOST : HWND_TOP,
+            0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+        g_state.osd_visible = true;
+        SetTimer(host, TIMER_HIDE_OSD, OSD_HIDE_DELAY_MS, NULL);
+
+        SelectObject(txt_dc, old_txt);
+        SelectObject(mem_dc, old_dst);
+    }
+
+    if (txt_bmp) DeleteObject(txt_bmp);
+    if (dst_bmp) DeleteObject(dst_bmp);
+    DeleteDC(txt_dc);
+    DeleteDC(mem_dc);
+    ReleaseDC(NULL, screen_dc);
+}
+
+static bool get_client_screen_rect(HWND host, RECT *out_rc) {
+    if (!host || !IsWindow(host) || !out_rc) {
+        return false;
+    }
+    RECT cr = { 0, 0, 0, 0 };
+    if (!GetClientRect(host, &cr)) {
+        return false;
+    }
+    if (cr.right <= cr.left || cr.bottom <= cr.top) {
+        return false;
+    }
+    MapWindowPoints(host, NULL, (POINT *)&cr, 2);
+    *out_rc = cr;
+    return true;
+}
+
+static void show_transition_mask(HWND host, const RECT *screen_rc) {
+    if (!host || !IsWindow(host) || !IsWindowVisible(host) || IsIconic(host) || !screen_rc) {
+        return;
+    }
+    int mw = screen_rc->right - screen_rc->left;
+    int mh = screen_rc->bottom - screen_rc->top;
+    if (mw <= 0 || mh <= 0) {
+        return;
+    }
+    HWND mask = ensure_mask_window(host);
+    if (!mask) {
+        return;
+    }
+    SetWindowPos(
+        mask,
+        g_state.topmost ? HWND_TOPMOST : HWND_TOP,
+        screen_rc->left, screen_rc->top, mw, mh,
+        SWP_NOACTIVATE | SWP_SHOWWINDOW);
+    UpdateWindow(mask);
+    g_state.mask_visible = true;
+    if (g_state.osd_visible && g_state.osd_hwnd && IsWindow(g_state.osd_hwnd)) {
+        SetWindowPos(
+            g_state.osd_hwnd,
+            g_state.topmost ? HWND_TOPMOST : HWND_TOP,
+            0, 0, 0, 0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    SetTimer(host, TIMER_HIDE_MASK, MASK_HIDE_DELAY_MS, NULL);
+}
+
+static void hide_transition_mask(HWND host) {
+    if (host && IsWindow(host)) {
+        KillTimer(host, TIMER_HIDE_MASK);
+    }
+    if (g_state.mask_hwnd && IsWindow(g_state.mask_hwnd)) {
+        ShowWindow(g_state.mask_hwnd, SW_HIDE);
+    }
+    g_state.mask_visible = false;
+}
+
 static void apply_volume(HWND hwnd) {
     win32_volume_cb_t cb = NULL;
     int pct = 50;
@@ -699,6 +1160,7 @@ static void apply_volume(HWND hwnd) {
         cb((float)pct / 100.0f, muted);
     }
     update_window_title(hwnd);
+    show_volume_osd(hwnd);
     win32_log("volume=%d%% muted=%d", pct, muted ? 1 : 0);
 }
 
@@ -1107,6 +1569,19 @@ static LRESULT CALLBACK host_wndproc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
     case WM_EXITSIZEMOVE:
         update_saved_geometry(hwnd);
         return 0;
+    case WM_MOVE:
+        if (g_state.osd_visible) {
+            reposition_volume_osd(hwnd);
+        }
+        return 0;
+    case WM_SIZE:
+        if (wParam == SIZE_MINIMIZED) {
+            hide_volume_osd(hwnd);
+            hide_transition_mask(hwnd);
+        } else if (g_state.osd_visible) {
+            reposition_volume_osd(hwnd);
+        }
+        return 0;
     case WM_SETCURSOR:
         if (LOWORD(lParam) == HTCLIENT && g_state.fullscreen && g_state.cursor_hidden && !g_state.in_context_menu) {
             SetCursor(NULL);
@@ -1128,6 +1603,12 @@ static LRESULT CALLBACK host_wndproc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
         } else if (wParam == TIMER_HOOK_CHILDREN) {
             KillTimer(hwnd, TIMER_HOOK_CHILDREN);
             hook_child_windows(hwnd);
+            return 0;
+        } else if (wParam == TIMER_HIDE_OSD) {
+            hide_volume_osd(hwnd);
+            return 0;
+        } else if (wParam == TIMER_HIDE_MASK) {
+            hide_transition_mask(hwnd);
             return 0;
         }
         break;
@@ -1174,17 +1655,26 @@ static LRESULT CALLBACK host_wndproc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
         }
 
         g_state.last_orient = new_orient;
+        bool orient_flipped = (prev_orient != 0 && prev_orient != new_orient);
         win32_log("video_size %dx%d orient=%d->%d fs=%d auto_fs=%d",
             vw, vh, prev_orient, new_orient,
             g_state.fullscreen ? 1 : 0, g_state.auto_fs_active ? 1 : 0);
 
         if (g_state.auto_landscape_fs && new_orient == 2 && prev_orient != 2 && !g_state.fullscreen) {
+            RECT mon_rc = { 0, 0, 0, 0 };
+            if (orient_flipped) {
+                get_monitor_rects(hwnd, NULL, &mon_rc);
+                show_transition_mask(hwnd, &mon_rc);
+            }
             set_fullscreen(hwnd, true);
             g_state.auto_fs_active = true;
             g_state.pending_resize_on_exit_fs = true;
             g_state.last_applied_w = vw;
             g_state.last_applied_h = vh;
             apply_sink_transform(hwnd);
+            if (orient_flipped) {
+                show_transition_mask(hwnd, &mon_rc);
+            }
             return 0;
         }
 
@@ -1192,6 +1682,12 @@ static LRESULT CALLBACK host_wndproc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
             g_state.auto_fs_active = false;
             g_state.pending_resize_on_exit_fs = true;
             set_fullscreen(hwnd, false);
+            if (orient_flipped) {
+                RECT cr;
+                if (get_client_screen_rect(hwnd, &cr)) {
+                    show_transition_mask(hwnd, &cr);
+                }
+            }
             return 0;
         }
 
@@ -1200,9 +1696,21 @@ static LRESULT CALLBACK host_wndproc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
             g_state.last_applied_w = vw;
             g_state.last_applied_h = vh;
             apply_sink_transform(hwnd);
+            if (orient_flipped) {
+                RECT cr;
+                if (get_client_screen_rect(hwnd, &cr)) {
+                    show_transition_mask(hwnd, &cr);
+                }
+            }
         } else if (g_state.auto_resize) {
             apply_size_for_orientation(hwnd, true, false);
             apply_sink_transform(hwnd);
+            if (orient_flipped) {
+                RECT cr;
+                if (get_client_screen_rect(hwnd, &cr)) {
+                    show_transition_mask(hwnd, &cr);
+                }
+            }
         }
         return 0;
     }
@@ -1210,6 +1718,7 @@ static LRESULT CALLBACK host_wndproc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
         update_saved_geometry(hwnd);
         KillTimer(hwnd, TIMER_HIDE_CURSOR);
         KillTimer(hwnd, TIMER_HOOK_CHILDREN);
+        destroy_overlay_windows(hwnd);
         g_state.fullscreen = false;
         g_state.auto_fs_active = false;
         g_state.cursor_hidden = false;
@@ -1226,6 +1735,7 @@ static LRESULT CALLBACK host_wndproc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
     case WM_DESTROY:
         KillTimer(hwnd, TIMER_HIDE_CURSOR);
         KillTimer(hwnd, TIMER_HOOK_CHILDREN);
+        destroy_overlay_windows(hwnd);
         if (g_state.host_hwnd == hwnd) {
             g_state.host_hwnd = NULL;
         }
@@ -1349,8 +1859,11 @@ static LRESULT CALLBACK ctrl_wndproc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
             update_saved_geometry(g_state.host_hwnd);
             KillTimer(g_state.host_hwnd, TIMER_HIDE_CURSOR);
             KillTimer(g_state.host_hwnd, TIMER_HOOK_CHILDREN);
+            destroy_overlay_windows(g_state.host_hwnd);
             DestroyWindow(g_state.host_hwnd);
             g_state.host_hwnd = NULL;
+        } else {
+            destroy_overlay_windows(NULL);
         }
         if (g_state.auto_fs_active) {
             g_state.fullscreen = false;

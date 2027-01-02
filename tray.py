@@ -1,5 +1,6 @@
 import os
 import sys
+import ctypes
 import logging
 import shlex
 import subprocess
@@ -8,6 +9,7 @@ import time
 import winreg
 import webbrowser
 
+from ctypes import wintypes
 from pathlib import Path
 from typing import List, Optional
 
@@ -97,6 +99,138 @@ class ArgumentManager:
             logging.error("Could not parse arguments.txt: %s", e)
             return []
 
+# ─── Bonjour Service Auto-Start (Non-Admin RP/WP) ───────────────────────────
+
+def ensure_bonjour_service_running(
+    service_name: str = "Bonjour Service",
+    timeout_sec: float = 8.0,
+) -> bool:
+    if sys.platform != "win32":
+        return True
+
+    SC_MANAGER_CONNECT = 0x0001
+    SERVICE_QUERY_STATUS = 0x0004
+    SERVICE_START = 0x0010
+
+    SERVICE_STOPPED = 1
+    SERVICE_START_PENDING = 2
+    SERVICE_STOP_PENDING = 3
+    SERVICE_RUNNING = 4
+
+    ERROR_ACCESS_DENIED = 5
+    ERROR_SERVICE_ALREADY_RUNNING = 1056
+    ERROR_SERVICE_DISABLED = 1058
+    ERROR_SERVICE_DOES_NOT_EXIST = 1060
+
+    class SERVICE_STATUS(ctypes.Structure):
+        _fields_ = [
+            ("dwServiceType", wintypes.DWORD),
+            ("dwCurrentState", wintypes.DWORD),
+            ("dwControlsAccepted", wintypes.DWORD),
+            ("dwWin32ExitCode", wintypes.DWORD),
+            ("dwServiceSpecificExitCode", wintypes.DWORD),
+            ("dwCheckPoint", wintypes.DWORD),
+            ("dwWaitHint", wintypes.DWORD),
+        ]
+
+    advapi32 = ctypes.WinDLL("advapi32", use_last_error=True)
+    advapi32.OpenSCManagerW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
+    advapi32.OpenSCManagerW.restype = wintypes.HANDLE
+    advapi32.OpenServiceW.argtypes = [wintypes.HANDLE, wintypes.LPCWSTR, wintypes.DWORD]
+    advapi32.OpenServiceW.restype = wintypes.HANDLE
+    advapi32.QueryServiceStatus.argtypes = [wintypes.HANDLE, ctypes.POINTER(SERVICE_STATUS)]
+    advapi32.QueryServiceStatus.restype = wintypes.BOOL
+    advapi32.StartServiceW.argtypes = [wintypes.HANDLE, wintypes.DWORD, ctypes.POINTER(wintypes.LPCWSTR)]
+    advapi32.StartServiceW.restype = wintypes.BOOL
+    advapi32.CloseServiceHandle.argtypes = [wintypes.HANDLE]
+    advapi32.CloseServiceHandle.restype = wintypes.BOOL
+
+    scm = None
+    svc = None
+    try:
+        scm = advapi32.OpenSCManagerW(None, None, SC_MANAGER_CONNECT)
+        if not scm:
+            err = ctypes.get_last_error()
+            logging.warning("OpenSCManagerW failed (error %s) while checking '%s'", err, service_name)
+            return False
+
+        svc = advapi32.OpenServiceW(scm, service_name, SERVICE_QUERY_STATUS | SERVICE_START)
+        if not svc:
+            err = ctypes.get_last_error()
+            if err == ERROR_SERVICE_DOES_NOT_EXIST:
+                logging.warning("'%s' is not installed. Run install-bonjour.ps1 -ManualStart as Administrator.", service_name)
+                return False
+            if err == ERROR_ACCESS_DENIED:
+                qsvc = advapi32.OpenServiceW(scm, service_name, SERVICE_QUERY_STATUS)
+                if qsvc:
+                    try:
+                        st = SERVICE_STATUS()
+                        if advapi32.QueryServiceStatus(qsvc, ctypes.byref(st)) and st.dwCurrentState == SERVICE_RUNNING:
+                            return True
+                    finally:
+                        advapi32.CloseServiceHandle(qsvc)
+                logging.warning(
+                    "Access denied starting '%s'. Re-run install-bonjour.ps1 -ManualStart as Administrator once "
+                    "to grant minimal Start/Stop (RP/WP) permission to the current user.",
+                    service_name,
+                )
+                return False
+            logging.warning("OpenServiceW failed for '%s' (error %s)", service_name, err)
+            return False
+
+        st = SERVICE_STATUS()
+        if not advapi32.QueryServiceStatus(svc, ctypes.byref(st)):
+            logging.warning("QueryServiceStatus failed for '%s' (error %s)", service_name, ctypes.get_last_error())
+            return False
+
+        if st.dwCurrentState == SERVICE_RUNNING:
+            return True
+
+        if st.dwCurrentState == SERVICE_STOP_PENDING:
+            stop_deadline = time.monotonic() + min(5.0, timeout_sec)
+            while time.monotonic() < stop_deadline:
+                time.sleep(0.2)
+                if not advapi32.QueryServiceStatus(svc, ctypes.byref(st)):
+                    break
+                if st.dwCurrentState == SERVICE_STOPPED:
+                    break
+
+        if st.dwCurrentState == SERVICE_STOPPED:
+            if not advapi32.StartServiceW(svc, 0, None):
+                err = ctypes.get_last_error()
+                if err == ERROR_SERVICE_DISABLED:
+                    logging.warning("'%s' is disabled. Change its startup type to Manual or Automatic.", service_name)
+                    return False
+                if err != ERROR_SERVICE_ALREADY_RUNNING:
+                    logging.warning("StartServiceW failed for '%s' (error %s)", service_name, err)
+                    return False
+
+        deadline = time.monotonic() + timeout_sec
+        while time.monotonic() < deadline:
+            if not advapi32.QueryServiceStatus(svc, ctypes.byref(st)):
+                logging.warning("QueryServiceStatus failed for '%s' (error %s)", service_name, ctypes.get_last_error())
+                return False
+            if st.dwCurrentState == SERVICE_RUNNING:
+                logging.info("Auto-started '%s'.", service_name)
+                return True
+            if st.dwCurrentState == SERVICE_STOPPED:
+                logging.warning("'%s' stopped unexpectedly while starting.", service_name)
+                return False
+            if st.dwCurrentState not in (SERVICE_START_PENDING, SERVICE_STOP_PENDING):
+                break
+            time.sleep(0.2)
+
+        logging.warning("Timed out waiting for '%s' to enter RUNNING state.", service_name)
+        return False
+    except Exception:
+        logging.exception("Unexpected error ensuring '%s' is running", service_name)
+        return False
+    finally:
+        if svc:
+            advapi32.CloseServiceHandle(svc)
+        if scm:
+            advapi32.CloseServiceHandle(scm)
+
 # ─── Server Process Manager ──────────────────────────────────────────────────
 
 class ServerManager:
@@ -113,6 +247,8 @@ class ServerManager:
         if not self.exe_path.exists():
             logging.error("uxplay.exe not found at %s", self.exe_path)
             return
+
+        ensure_bonjour_service_running()
 
         cmd = [str(self.exe_path)] + self.arg_mgr.read_args()
         logging.info("Starting UxPlay: %s", cmd)

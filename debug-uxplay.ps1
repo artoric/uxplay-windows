@@ -76,6 +76,17 @@ $prevEap = $ErrorActionPreference
 try {
     & $writeBoth "=== UxPlay Debug Log ($logName) ==="
     & $writeBoth "[INFO] Privacy-filtered debug mode active (device/IP/MAC/hostname/username stripped)."
+    if ($svc -and $svc.Status -ne "Running") {
+        try {
+            Start-Service -Name "Bonjour Service" -ErrorAction Stop
+            $svc.WaitForStatus([System.ServiceProcess.ServiceControllerStatus]::Running, [TimeSpan]::FromSeconds(8))
+            $svc.Refresh()
+            $svcLine = "[INFO] Bonjour Service: $($svc.Status) ($($svc.StartType))"
+            & $writeBoth "[INFO] Auto-started 'Bonjour Service'."
+        } catch {
+            & $writeBoth "[WARN] Could not auto-start 'Bonjour Service'. Re-run install-bonjour.ps1 -ManualStart as Administrator once to enable non-admin start, or start it manually."
+        }
+    }
     & $writeBoth $svcLine
     if ($svc -and $svc.Status -ne "Running") {
         & $writeBoth "[WARN] Bonjour Service is not running. Start it in elevated PowerShell if device discovery fails."
