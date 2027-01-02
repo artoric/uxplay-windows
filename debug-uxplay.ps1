@@ -70,6 +70,9 @@ $writeBoth = {
     $sw.WriteLine($text)
 }
 
+$exitCode = 0
+$prevEap = $ErrorActionPreference
+
 try {
     & $writeBoth "=== UxPlay Debug Log ($logName) ==="
     & $writeBoth "[INFO] Privacy-filtered debug mode active (device/IP/MAC/hostname/username stripped)."
@@ -81,19 +84,28 @@ try {
     & $writeBoth "[INFO] Press Ctrl+C to stop."
     & $writeBoth ""
 
+    $ErrorActionPreference = "Continue"
     & $uxplayExe @extraArgs -d 1 2>&1 | ForEach-Object {
-        $line = $_.ToString()
+        if ($_ -is [System.Management.Automation.ErrorRecord]) {
+            $line = if ($_.Exception -and $_.Exception.Message) { $_.Exception.Message } else { $_.ToString() }
+        } else {
+            $line = [string]$_
+        }
+        $line = [regex]::Replace($line, '(?i)(Users[\\/])[^\\/\s"'']+', '$1<USER>')
         [Console]::WriteLine($line)
         $sw.WriteLine($line)
     }
+    $exitCode = if ($null -ne $LASTEXITCODE) { $LASTEXITCODE } else { 0 }
+} catch {
+    $errMsg = [regex]::Replace($_.Exception.Message, '(?i)(Users[\\/])[^\\/\s"'']+', '$1<USER>')
+    & $writeBoth "[ERROR] $errMsg"
+    $exitCode = 1
 } finally {
+    $ErrorActionPreference = $prevEap
     $sw.Flush()
     $sw.Dispose()
     [Console]::WriteLine("")
     [Console]::WriteLine("[INFO] Debug log saved: $logName")
 }
 
-if ($null -ne $LASTEXITCODE) {
-    exit $LASTEXITCODE
-}
-exit 0
+exit $exitCode

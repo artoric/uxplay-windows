@@ -94,6 +94,7 @@ typedef struct {
 
     bool cursor_hidden;
     bool in_context_menu;
+    bool rbutton_down;
     POINT last_cursor_pos;
 
     bool drag_pending;
@@ -485,6 +486,11 @@ static void set_fullscreen(HWND hwnd, bool enable) {
                 SWP_FRAMECHANGED | SWP_SHOWWINDOW);
         } else {
             apply_size_for_orientation(hwnd, true, true);
+            SetWindowPos(
+                hwnd,
+                g_state.topmost ? HWND_TOPMOST : HWND_NOTOPMOST,
+                0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
         }
     }
 }
@@ -495,6 +501,9 @@ static LRESULT CALLBACK child_wndproc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARA
 
     if (uMsg == WM_NCHITTEST) {
         return HTTRANSPARENT;
+    }
+    if (uMsg == WM_CONTEXTMENU) {
+        return 0;
     }
 
     if (uMsg == WM_NCDESTROY) {
@@ -552,6 +561,11 @@ static void hook_child_windows(HWND hwnd) {
 }
 
 static void show_context_menu(HWND hwnd, int x, int y) {
+    if (g_state.in_context_menu) {
+        return;
+    }
+    g_state.rbutton_down = false;
+
     HMENU menu = CreatePopupMenu();
     HMENU opacity_menu = CreatePopupMenu();
     if (!menu || !opacity_menu) {
@@ -599,11 +613,13 @@ static void show_context_menu(HWND hwnd, int x, int y) {
     SetForegroundWindow(hwnd);
     UINT cmd = (UINT)TrackPopupMenu(
         menu,
-        TPM_RIGHTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
+        TPM_LEFTBUTTON | TPM_RETURNCMD | TPM_NONOTIFY,
         x, y, 0, hwnd, NULL);
 
     g_state.in_context_menu = false;
     DestroyMenu(menu);
+    PostMessageW(hwnd, WM_NULL, 0, 0);
+    win32_log("context_menu cmd=%u", cmd);
 
     switch (cmd) {
     case IDM_FULLSCREEN:
@@ -803,6 +819,9 @@ static LRESULT CALLBACK host_wndproc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
         return 0;
     case WM_LBUTTONUP:
     case WM_CAPTURECHANGED:
+        if (uMsg == WM_CAPTURECHANGED) {
+            g_state.rbutton_down = false;
+        }
         if (g_state.drag_pending) {
             g_state.drag_pending = false;
             if (uMsg == WM_LBUTTONUP && GetCapture() == hwnd) {
@@ -810,6 +829,10 @@ static LRESULT CALLBACK host_wndproc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
             }
         }
         return 0;
+    case WM_CANCELMODE:
+    case WM_KILLFOCUS:
+        g_state.rbutton_down = false;
+        break;
     case WM_MOUSEMOVE: {
         if (g_state.drag_pending && (wParam & MK_LBUTTON)) {
             int dx = abs(GET_X_LPARAM(lParam) - g_state.drag_start_pt.x);
@@ -842,15 +865,31 @@ static LRESULT CALLBACK host_wndproc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
         }
         set_fullscreen(hwnd, !g_state.fullscreen);
         return 0;
+    case WM_RBUTTONDOWN:
+        g_state.rbutton_down = true;
+        return 0;
     case WM_RBUTTONUP: {
-        POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
-        ClientToScreen(hwnd, &pt);
-        show_context_menu(hwnd, pt.x, pt.y);
+        bool was_down = g_state.rbutton_down;
+        g_state.rbutton_down = false;
+        if (was_down && !g_state.in_context_menu) {
+            POINT pt = { GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam) };
+            ClientToScreen(hwnd, &pt);
+            show_context_menu(hwnd, pt.x, pt.y);
+        }
         return 0;
     }
     case WM_CONTEXTMENU:
-        if (GET_X_LPARAM(lParam) != -1 || GET_Y_LPARAM(lParam) != -1) {
-            show_context_menu(hwnd, GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam));
+        if ((HWND)wParam != hwnd) {
+            return 0;
+        }
+        if (GET_X_LPARAM(lParam) == -1 && GET_Y_LPARAM(lParam) == -1) {
+            if (!g_state.in_context_menu) {
+                RECT cr;
+                GetClientRect(hwnd, &cr);
+                POINT pt = { (cr.left + cr.right) / 2, (cr.top + cr.bottom) / 2 };
+                ClientToScreen(hwnd, &pt);
+                show_context_menu(hwnd, pt.x, pt.y);
+            }
             return 0;
         }
         break;
@@ -986,12 +1025,8 @@ static LRESULT CALLBACK host_wndproc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
         update_saved_geometry(hwnd);
         KillTimer(hwnd, TIMER_HIDE_CURSOR);
         KillTimer(hwnd, TIMER_HOOK_CHILDREN);
-        if (g_state.auto_fs_active) {
-            g_state.fullscreen = false;
-            g_state.auto_fs_active = false;
-        } else {
-            g_state.fullscreen = false;
-        }
+        g_state.fullscreen = false;
+        g_state.auto_fs_active = false;
         g_state.cursor_hidden = false;
         g_state.last_orient = 0;
         g_state.last_applied_w = 0;
@@ -1082,6 +1117,7 @@ static HWND create_host_window_on_ui(int init_w, int init_h) {
 
     g_state.host_hwnd = hwnd;
     g_state.drag_pending = false;
+    g_state.rbutton_down = false;
     g_state.cursor_hidden = false;
     g_state.last_orient = has_real ? ((vh > vw) ? 1 : 2) : 0;
 
